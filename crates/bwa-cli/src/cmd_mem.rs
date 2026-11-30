@@ -450,8 +450,9 @@ pub struct MemArgs {
     // lines are inserted. Interaction with the generated header: supplying any `@SQ` line here
     // SUPPRESSES all the generated `@SQ` lines (`bwa_print_sam_hdr`, `bwa.cpp:523`).
     /// Insert STR into the header if it starts with @, or insert the lines of FILE.
-    #[arg(short = 'H')]
-    pub header_insert: Option<String>,
+    /// Repeatable: every `-H` is kept, in order, as `bwa_insert_header` does.
+    #[arg(short = 'H', action = clap::ArgAction::Append)]
+    pub header_insert: Vec<String>,
     // `-I FLOAT[,FLOAT[,INT[,INT]]]` -> `pes[1]` and `aux.pes0` (`fastmap.cpp:777-793`).
     // mean,stddev,max,min of the insert size, in bases. Fixes the distribution instead of inferring
     // it per batch, so it also removes `-K`'s influence on paired-end output. Only the FR
@@ -2185,7 +2186,7 @@ fn forget_index(fm: bwa_index::FmIndex, bns: bwa_index::BntSeq) {
 /// neither option was given. Errors on an unreadable `-H` file or a malformed `-R`.
 fn extra_header_lines(args: &MemArgs) -> anyhow::Result<Vec<String>> {
     let mut hdr_parts: Vec<String> = Vec::new();
-    if let Some(header_arg) = &args.header_insert {
+    for header_arg in &args.header_insert {
         if let Some(rest) = header_arg.strip_prefix('@') {
             hdr_parts.push(bwa_core::rg::escape(&format!("@{rest}")));
         } else {
@@ -2377,6 +2378,26 @@ pub fn run(mut args: MemArgs, argv: &[String]) -> anyhow::Result<()> {
         .unwrap_or(opt.chunk_size * i64::from(opt.n_threads))
         .max(1) as usize;
 
+    // ================= Check the cheap arguments before the index load =================
+    //
+    // A bad `-R`/`-H`/`-I` or an unwritable `-o` fails here, not after seconds of index load (bwa
+    // fopens `-o` during getopt).
+    let hdr_parts = extra_header_lines(&args)?;
+    // `-I` fixes the insert-size distribution instead of inferring it per batch.
+    // `Some` = use these four orientation stats for every batch, `None` = call `mem_pestat` per
+    // batch. Single-end runs ignore it entirely.
+    let pes0 = match &args.insert_size {
+        Some(s) => Some(parse_insert_size(s)?),
+        None => None,
+    };
+    // The sink. Written to directly for the header below, then MOVED into the pipeline's writer
+    // thread, which is the only thread that touches it afterwards.
+    let mut out = Output::open(args.output.as_deref(), n_threads, args.reference.as_deref())
+        .map_err(|e| match &args.output {
+            Some(path) => anyhow::anyhow!("-o {}: {e}", path.display()),
+            None => e,
+        })?;
+
     // ================= Start reading before loading the index =================
     //
     // The reader opens the FASTQ, inflates it if gzipped and parses records; at the default `-K` on
@@ -2468,8 +2489,6 @@ pub fn run(mut args: MemArgs, argv: &[String]) -> anyhow::Result<()> {
         })
         .collect();
 
-    // ================= Assemble the SAM header =================
-    let hdr_parts = extra_header_lines(&args)?;
     // The extra header block as one newline-joined string, or `None` for "no extra lines" (which is
     // what `write_header` needs to distinguish, since an empty string would emit a blank line).
     let hdr_lines = if hdr_parts.is_empty() {
@@ -2500,18 +2519,7 @@ pub fn run(mut args: MemArgs, argv: &[String]) -> anyhow::Result<()> {
         h => h,
     };
 
-    // `-I` fixes the insert-size distribution instead of inferring it per batch.
-    // `Some` = use these four orientation stats for every batch, `None` = call `mem_pestat` per
-    // batch. Single-end runs ignore it entirely.
-    let pes0 = match &args.insert_size {
-        Some(s) => Some(parse_insert_size(s)?),
-        None => None,
-    };
-
-    // ================= Open the sink and write the header =================
-    // The sink. Written to directly for the header here, then MOVED into the pipeline's writer
-    // thread, which is the only thread that touches it afterwards.
-    let mut out = Output::open(args.output.as_deref(), n_threads, args.reference.as_deref())?;
+    // ================= Write the header =================
     // The raw command line for `@PG CL:`. Single-space joined, so a quoted argument containing
     // spaces is not re-quoted; that matches what bwa writes.
     //
