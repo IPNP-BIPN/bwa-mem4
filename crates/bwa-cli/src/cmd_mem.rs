@@ -450,8 +450,9 @@ pub struct MemArgs {
     // lines are inserted. Interaction with the generated header: supplying any `@SQ` line here
     // SUPPRESSES all the generated `@SQ` lines (`bwa_print_sam_hdr`, `bwa.cpp:523`).
     /// Insert STR into the header if it starts with @, or insert the lines of FILE.
-    #[arg(short = 'H')]
-    pub header_insert: Option<String>,
+    /// Repeatable: every `-H` is kept, in order, as `bwa_insert_header` does.
+    #[arg(short = 'H', action = clap::ArgAction::Append)]
+    pub header_insert: Vec<String>,
     // `-I FLOAT[,FLOAT[,INT[,INT]]]` -> `pes[1]` and `aux.pes0` (`fastmap.cpp:777-793`).
     // mean,stddev,max,min of the insert size, in bases. Fixes the distribution instead of inferring
     // it per batch, so it also removes `-K`'s influence on paired-end output. Only the FR
@@ -1350,13 +1351,10 @@ impl HtsTranscoder {
             self.header_text.push(b'\n');
             return Ok(());
         }
-        let writer = self.open_writer()?;
-        // `from_sam` is htslib's own `sam_parse1`, i.e. the same parser samtools uses when it reads
-        // our SAM file back. That equivalence is the point: whatever samtools would make of the
-        // text, the BAM/CRAM holds.
-        let rec = bam::Record::from_sam(&writer.header, line)?;
-        writer.write(&rec)?;
-        Ok(())
+        // htslib's own `sam_parse1`, i.e. the same parser samtools uses when it reads our SAM
+        // file back. That equivalence is the point: whatever samtools would make of the text, the
+        // BAM/CRAM holds.
+        self.open_writer()?.write_sam_line(line)
     }
 
     /// The writer, opening the file on first use now that `header_text` is complete.
@@ -1417,6 +1415,11 @@ struct HtsWriter {
     /// The parsed header. Owned here because `sam_write1` needs it on every record (it maps RNAME
     /// to a numeric tid) and `Record::from_sam` needs it to parse one.
     header: bam::HeaderView,
+    /// One record and one line buffer reused for every line: `Record::from_sam` allocated both
+    /// per record on this single thread, and `unwrap`ped `from_utf8` on its error path (a panic,
+    /// so an abort and a BAM without EOF block, on a non-UTF-8 QNAME htslib rejects).
+    rec: bam::Record,
+    line: Vec<u8>,
 }
 
 // SAFETY: `htsFile` is not shared, only moved: the sink is created on the main thread and handed to
@@ -1469,6 +1472,8 @@ impl HtsWriter {
         let this = HtsWriter {
             fp,
             header: bam::HeaderView::from_bytes(header_text),
+            rec: bam::Record::new(),
+            line: Vec::new(),
         };
         if let Some(reference) = reference {
             let cref = std::ffi::CString::new(reference.as_os_str().as_encoded_bytes())
@@ -1500,9 +1505,33 @@ impl HtsWriter {
 
     /// Write one record. The header must be the one it was parsed against: `sam_write1` reads the
     /// record's numeric `tid`, which only means anything relative to that header's @SQ order.
-    fn write(&mut self, rec: &bam::Record) -> anyhow::Result<()> {
+    fn write_sam_line(&mut self, line: &[u8]) -> anyhow::Result<()> {
+        // NUL-terminated copy, passed exactly as `Record::from_sam` passes it (`l` = `m` = len + 1).
+        self.line.clear();
+        self.line.extend_from_slice(line);
+        self.line.push(0);
+        let mut ks = htslib::kstring_t {
+            s: self.line.as_mut_ptr().cast(),
+            l: self.line.len(),
+            m: self.line.len(),
+        };
+        // SAFETY: `ks` points at `self.line`, live for the call; the header and record are live
+        // and owned here. `sam_parse1` resets the record it fills, as in samtools' read loop.
+        let parsed = unsafe {
+            htslib::sam_parse1(
+                &mut ks,
+                self.header.inner_ptr() as *mut htslib::bam_hdr_t,
+                self.rec.inner_mut(),
+            )
+        };
+        if parsed < 0 {
+            anyhow::bail!(
+                "htslib could not parse SAM line: {}",
+                String::from_utf8_lossy(line)
+            );
+        }
         // SAFETY: all three pointers are live, and htslib only reads the header and the record.
-        if unsafe { htslib::sam_write1(self.fp, self.header.inner_ptr(), rec.inner()) } < 0 {
+        if unsafe { htslib::sam_write1(self.fp, self.header.inner_ptr(), self.rec.inner()) } < 0 {
             anyhow::bail!("writing a BAM/CRAM record failed");
         }
         Ok(())
@@ -2019,7 +2048,11 @@ fn run_pipeline<B: Send>(
                 let t1 = probe.then(std::time::Instant::now);
                 // In order, so the concatenation of the pieces is exactly the batch's SAM text.
                 // `Output`'s buffering is what turns these back into few, large syscalls.
-                out.write_pieces(&pieces)?;
+                // A failed BGZF write surfaces here only as "pipeline stopped"; the real io::Error
+                // (ENOSPC, EIO) is what `finish` returns, so report that one.
+                if let Err(e) = out.write_pieces(&pieces) {
+                    return Err(out.finish().err().unwrap_or_else(|| e.into()));
+                }
                 if let (Some(t0), Some(t1)) = (t0, t1) {
                     blocked += t1.duration_since(t0).as_secs_f64();
                     writing += t1.elapsed().as_secs_f64();
@@ -2181,7 +2214,7 @@ fn forget_index(fm: bwa_index::FmIndex, bns: bwa_index::BntSeq) {
 /// neither option was given. Errors on an unreadable `-H` file or a malformed `-R`.
 fn extra_header_lines(args: &MemArgs) -> anyhow::Result<Vec<String>> {
     let mut hdr_parts: Vec<String> = Vec::new();
-    if let Some(header_arg) = &args.header_insert {
+    for header_arg in &args.header_insert {
         if let Some(rest) = header_arg.strip_prefix('@') {
             hdr_parts.push(bwa_core::rg::escape(&format!("@{rest}")));
         } else {
@@ -2373,6 +2406,26 @@ pub fn run(mut args: MemArgs, argv: &[String]) -> anyhow::Result<()> {
         .unwrap_or(opt.chunk_size * i64::from(opt.n_threads))
         .max(1) as usize;
 
+    // ================= Check the cheap arguments before the index load =================
+    //
+    // A bad `-R`/`-H`/`-I` or an unwritable `-o` fails here, not after seconds of index load (bwa
+    // fopens `-o` during getopt).
+    let hdr_parts = extra_header_lines(&args)?;
+    // `-I` fixes the insert-size distribution instead of inferring it per batch.
+    // `Some` = use these four orientation stats for every batch, `None` = call `mem_pestat` per
+    // batch. Single-end runs ignore it entirely.
+    let pes0 = match &args.insert_size {
+        Some(s) => Some(parse_insert_size(s)?),
+        None => None,
+    };
+    // The sink. Written to directly for the header below, then MOVED into the pipeline's writer
+    // thread, which is the only thread that touches it afterwards.
+    let mut out = Output::open(args.output.as_deref(), n_threads, args.reference.as_deref())
+        .map_err(|e| match &args.output {
+            Some(path) => anyhow::anyhow!("-o {}: {e}", path.display()),
+            None => e,
+        })?;
+
     // ================= Start reading before loading the index =================
     //
     // The reader opens the FASTQ, inflates it if gzipped and parses records; at the default `-K` on
@@ -2464,8 +2517,6 @@ pub fn run(mut args: MemArgs, argv: &[String]) -> anyhow::Result<()> {
         })
         .collect();
 
-    // ================= Assemble the SAM header =================
-    let hdr_parts = extra_header_lines(&args)?;
     // The extra header block as one newline-joined string, or `None` for "no extra lines" (which is
     // what `write_header` needs to distinguish, since an empty string would emit a blank line).
     let hdr_lines = if hdr_parts.is_empty() {
@@ -2496,18 +2547,7 @@ pub fn run(mut args: MemArgs, argv: &[String]) -> anyhow::Result<()> {
         h => h,
     };
 
-    // `-I` fixes the insert-size distribution instead of inferring it per batch.
-    // `Some` = use these four orientation stats for every batch, `None` = call `mem_pestat` per
-    // batch. Single-end runs ignore it entirely.
-    let pes0 = match &args.insert_size {
-        Some(s) => Some(parse_insert_size(s)?),
-        None => None,
-    };
-
-    // ================= Open the sink and write the header =================
-    // The sink. Written to directly for the header here, then MOVED into the pipeline's writer
-    // thread, which is the only thread that touches it afterwards.
-    let mut out = Output::open(args.output.as_deref(), n_threads, args.reference.as_deref())?;
+    // ================= Write the header =================
     // The raw command line for `@PG CL:`. Single-space joined, so a quoted argument containing
     // spaces is not re-quoted; that matches what bwa writes.
     //
