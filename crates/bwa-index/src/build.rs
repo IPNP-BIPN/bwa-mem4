@@ -368,7 +368,9 @@ pub fn build_index_parts(
     fm_index: bool,
 ) -> Result<()> {
     let contigs = read_fasta(fasta)?;
-    if contigs.is_empty() {
+    // Headers with no bases (`>a\n>b\n`) too: bwa-mem2 asserts `seq_len > 0`, and an index with
+    // `l_pac = 0` would make `mem` print `@SQ LN:0`.
+    if contigs.iter().all(|c| c.seq.is_empty()) {
         return Err(Error::Other("empty FASTA".into()));
     }
 
@@ -436,7 +438,11 @@ pub fn build_index_parts(
         }
         // `len` is this contig's base count: every raw byte produced exactly one code, including
         // the ambiguous ones (they were replaced, not dropped), so this equals `c.seq.len()`.
-        let len = (forward.len() - start) as i32;
+        // `.ann` stores it as an int32 (bwa-mem2 too, which wraps); refuse rather than write a
+        // negative `@SQ LN:`.
+        let len = i32::try_from(forward.len() - start).map_err(|_| {
+            Error::IndexFormat(format!("contig {} is longer than 2^31-1 bases", c.name))
+        })?;
         let anno = if c.comment.is_empty() {
             b"(null)".to_vec()
         } else {
@@ -462,9 +468,13 @@ pub fn build_index_parts(
     // A rebuild writes .pac/.ann/.amb long before the .bwt (the suffix array, the step that runs
     // out of memory, sits between them). Drop the old .bwt first, so a build that dies there
     // leaves no index rather than a new .pac beside an old .bwt that `mem` would happily load.
-    match std::fs::remove_file(sibling(prefix, "bwt.2bit.64")) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-        _ => {}
+    // The others are unlinked too, never truncated in place: a running `mem` has the old .pac
+    // mmapped, and truncating that inode would SIGBUS it. Unlinked, it keeps the old file.
+    for ext in ["bwt.2bit.64", "pac", "ann", "amb", "0123"] {
+        match std::fs::remove_file(sibling(prefix, ext)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
     }
 
     // 2. Write .pac (2-bit packed forward reference).
@@ -511,7 +521,7 @@ pub fn build_index_parts(
     // `forward` is now captured in bref; free it before the suffix array (~3 GB at genome scale).
     drop(forward);
     if unpacked {
-        File::create(sibling(prefix, "0123")).and_then(|f| BufWriter::new(f).write_all(&bref))?;
+        std::fs::write(sibling(prefix, "0123"), &bref)?;
     }
 
     // 5. Build and write the FM-index (.bwt.2bit.64).
@@ -551,13 +561,16 @@ fn sibling(prefix: &Path, ext: &str) -> PathBuf {
 /// One [`FastaContig`] per `>` header, in FILE order, which is the order that fixes every contig's
 /// forward offset. Sequence lines appearing before any header are silently dropped (there is no
 /// `contigs.last_mut()` to append to). An empty or headerless file yields an empty vector, which
-/// [`build_index`] rejects. Records with a header but no sequence lines are kept with `seq` empty.
+/// [`build_index`] rejects. Records with a header but no sequence lines are kept with `seq` empty
+/// (rejected too when every record is).
 /// `index --meth`'s seed FASTA (`meth_index_build` in fg-labs/bwa-mem3 0.16, MIT): every contig
 /// of `fasta` twice, `r<name>` with G->A then `f<name>` with C->T, uppercased first, 100 bases a
 /// line. Its index (`<ref>.meth.*`) is what `mem --meth` seeds on.
 pub fn write_meth_fasta(fasta: &Path, out: &Path) -> Result<()> {
     let contigs = read_fasta(fasta)?;
-    if contigs.is_empty() {
+    // Headers with no bases (`>a\n>b\n`) too: bwa-mem2 asserts `seq_len > 0`, and an index with
+    // `l_pac = 0` would make `mem` print `@SQ LN:0`.
+    if contigs.iter().all(|c| c.seq.is_empty()) {
         return Err(Error::Other("empty FASTA".into()));
     }
     let mut w = std::io::BufWriter::new(std::fs::File::create(out)?);
@@ -1154,6 +1167,41 @@ fn write_fm_index(path: &Path, bref: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A rebuild replaces each file with a new inode, so a running `mem` that mmapped the old .pac
+    /// keeps reading the old bytes instead of a truncated file (SIGBUS).
+    #[test]
+    #[cfg(unix)]
+    fn rebuild_never_truncates_in_place() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("bwa-reidx-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fasta = dir.join("t.fa");
+        std::fs::write(&fasta, b">c\nACGTACGTTTGACCA\n").unwrap();
+        build_index(&fasta).unwrap();
+        let old = std::fs::File::open(dir.join("t.fa.pac")).unwrap();
+        let old_bytes = std::fs::read(dir.join("t.fa.pac")).unwrap();
+        build_index(&fasta).unwrap();
+        for ext in ["pac", "ann", "amb", "0123", "bwt.2bit.64"] {
+            assert!(dir.join(format!("t.fa.{ext}")).exists(), "{ext}");
+        }
+        let new_ino = std::fs::metadata(dir.join("t.fa.pac")).unwrap().ino();
+        assert_ne!(old.metadata().unwrap().ino(), new_ino);
+        assert_eq!(old.metadata().unwrap().len(), old_bytes.len() as u64);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Headers with no bases are refused, as bwa-mem2 refuses them (`seq_len > 0`).
+    #[test]
+    fn headers_only_fasta_is_refused() {
+        let dir = std::env::temp_dir().join(format!("bwa-empty-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fasta = dir.join("t.fa");
+        std::fs::write(&fasta, b">a\n>b\n").unwrap();
+        assert!(build_index(&fasta).is_err());
+        assert!(!dir.join("t.fa.pac").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// Whitespace inside a sequence line is a base for bwa-mem2 (kseq keeps it; `nt4` makes it
     /// ambiguous); only the newline, one trailing `\r` and empty lines vanish. Measured against
