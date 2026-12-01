@@ -1,17 +1,17 @@
-# Graph Report - wt-graphify-bwa-mem4  (2026-11-30)
+# Graph Report - wt-graphify-bwa-mem4  (2026-12-01)
 
 ## Corpus Check
-- 163 files · ~691,569 words
+- 163 files · ~691,907 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 17 file(s) not represented in the graph (top: (none) 4, .toml 2, .log 2)
 
 ## Summary
-- 3883 nodes · 6987 edges · 327 communities (263 shown, 64 thin omitted)
-- Extraction: 97% EXTRACTED · 3% INFERRED · 0% AMBIGUOUS · INFERRED: 238 edges (avg confidence: 0.84)
+- 3887 nodes · 6990 edges · 324 communities (259 shown, 65 thin omitted)
+- Extraction: 97% EXTRACTED · 3% INFERRED · 0% AMBIGUOUS · INFERRED: 239 edges (avg confidence: 0.84)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `446e2b52`
+- Built from commit: `d8f39b8d`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -29,7 +29,7 @@
 - main.rs
 - across.rs
 - cmd_mem.rs
-- path
+- bad_input.rs
 - steps
 - super
 - stage_alloc.rs
@@ -95,22 +95,22 @@
 - docker_gates.sh
 - enabled
 - OnceLock
-- sais_rec
+- mem_sam_pe
 - sam.rs
 - mem_gen_alt
 - bench-arm.yml
 - max_threads
 - dry_run
-- bntseq.rs
+- BntSeq
 - seedflt.rs
 - lockstep-sweep
 - inputs
 - steps
 - hugepage.rs
-- Stage
+- SyncAsAsync<B>
 - unwrap_multiline_fastq
 - Methylation mode (`--meth`)
-- instant
+- bntseq.rs
 - Deep research: is there an unexplored exact speedup? (2026-07-29)
 - A machine-independent model of this aligner's thread scaling
 - env
@@ -118,15 +118,15 @@
 - jobs
 - HtsWriter
 - cmd_longread.rs
-- star_vs_fm.rs
-- .load
+- instant
+- bwa-diff/src/lib.rs
 - FastqReader
 - #57 : perf(gpu): co-ordonnancement CPU+GPU, le partage des jobs est gratuit en risque
 - Design: speed and RAM, measured against `fg-labs/bwa-mem3`
 - inputs
 - steps
 - CLAUDE.md
-- sel
+- mem_aln2sam
 - .backward_ext
 - rand48.rs
 - open_reader
@@ -157,7 +157,7 @@
 - run
 - build.sh
 - unpack16
-- seq_emit_bench.rs
+- MiMalloc
 - Tier
 - RescueTier
 - #52 : meta: hybride CPU+GPU, le plafond est 2,45x et le GPU integre suffit deja
@@ -172,10 +172,10 @@
 - giab32_headline.sh
 - giab_publication.sh
 - Apple Silicon memory-subsystem probes
-- hybrid_bench.rs
-- bwt_binning.rs
-- bwa-index/src/lib.rs
-- ByteStr
+- path
+- batch_count.rs
+- cmd_index.rs
+- batch_overlap.rs
 - bench_batch.rs
 - RowMax
 - Adding a GPU, without giving up byte-identity
@@ -193,7 +193,6 @@
 - align_reads_batched_inner
 - FULL_BAND_FOR_FIELD_GATES
 - load_dump
-- score_sort_bench.rs
 - run
 - PassHash
 - piece16
@@ -221,10 +220,8 @@
 - fork_bench.sh
 - giab_happy.sh
 - graviton_setup.sh
-- unpack_bench.rs
 - Bases
 - Mode
-- AVX-512 : ce n'est pas une loterie, la fonctionnalite n'est pas exposee (2026-08-09)
 - Round 3: three structural ideas, all priced before building, all under the floor
 - hugepage-probe
 - read_pairs
@@ -307,7 +304,6 @@
 - README.md
 - super
 - Stage
-- reference
 - What is left to make this faster, at 2026, under byte-identity
 - Part two: the dead ends, and why (issue #49)
 - Part one: the ceiling per CPU class, and the plan (issue #51)
@@ -345,8 +341,8 @@
 
 ## Import Cycles
 - 1-file cycle: `crates/bwa-cli/src/stage_time.rs -> crates/bwa-cli/src/stage_time.rs`
-- 1-file cycle: `crates/bwa-io/src/fastq.rs -> crates/bwa-io/src/fastq.rs`
 - 1-file cycle: `crates/bwa-core/src/error.rs -> crates/bwa-core/src/error.rs`
+- 1-file cycle: `crates/bwa-io/src/fastq.rs -> crates/bwa-io/src/fastq.rs`
 - 1-file cycle: `crates/bwa-neon/src/rescue_band.rs -> crates/bwa-neon/src/rescue_band.rs`
 - 1-file cycle: `crates/bwa-neon/src/batched.rs -> crates/bwa-neon/src/batched.rs`
 - 1-file cycle: `crates/bwa-seed/src/lib.rs -> crates/bwa-seed/src/lib.rs`
@@ -365,7 +361,7 @@
 - 3-file cycle: `crates/bwa-mem/src/cigar.rs -> crates/bwa-mem/src/lib.rs -> crates/bwa-mem/src/primary.rs -> crates/bwa-mem/src/cigar.rs`
 - 3-file cycle: `crates/bwa-mem/src/cigar.rs -> crates/bwa-mem/src/primary.rs -> crates/bwa-mem/src/lib.rs -> crates/bwa-mem/src/cigar.rs`
 
-## Communities (327 total, 64 thin omitted)
+## Communities (324 total, 65 thin omitted)
 
 ### Community 0 - "bwa-seed/src/lib.rs"
 Cohesion: 0.05
@@ -376,12 +372,12 @@ Cohesion: 0.06
 Nodes (70): T, build_chains(), build_chains_from_resolved(), build_chains_from_smems(), build_chains_meth(), build_filtered_chains(), chain_seeds(), ChainSeeds (+62 more)
 
 ### Community 2 - "pe.rs"
-Cohesion: 0.05
-Nodes (67): Anchor, ANCHORS, batch_mate_rescue(), best_pair(), best_pair_matches_sorted_list(), bns_fetch_seq(), bns_fetch_seq_into(), cal_sub() (+59 more)
+Cohesion: 0.06
+Nodes (46): Anchor, ANCHORS, batch_mate_rescue(), best_pair(), best_pair_matches_sorted_list(), DECIBANS_PER_NAT, dump(), enabled() (+38 more)
 
 ### Community 3 - "batched.rs"
 Cohesion: 0.04
-Nodes (44): avx2_u8_and_i16_match_scalar(), avx512_u8_and_i16_match_scalar(), BITREV, block_mismatches(), BLOCK_SHIFT, bucket(), BUCKETS, CALL_HIST (+36 more)
+Nodes (48): avx2_u8_and_i16_match_scalar(), avx512_u8_and_i16_match_scalar(), BITREV, block_mismatches(), BLOCK_SHIFT, block_walk_equals_the_byte_walk(), BUCKETS, CALL_HIST (+40 more)
 
 ### Community 4 - "shape_fuzz.py"
 Cohesion: 0.06
@@ -392,7 +388,7 @@ Cohesion: 0.05
 Nodes (47): allocations_land_in_the_current_stage_and_the_peak_is_the_live_maximum(), B_ALIGN, B_ALIGN_CHAIN, B_ALIGN_EXTEND, B_ALIGN_SA, B_ALIGN_SEED, B_READER, B_UNSTAGED (+39 more)
 
 ### Community 6 - "Batch"
-Cohesion: 0.13
+Cohesion: 0.12
 Nodes (16): rescue_avx512_ok(), u8_score_table(), avx512_band_kernel_matches_avx2(), band_bench(), band_stats(), Batch, enabled(), mat5_of() (+8 more)
 
 ### Community 7 - "lisa.rs"
@@ -400,28 +396,28 @@ Cohesion: 0.07
 Nodes (24): bidirectional_interval_matches_fmindex(), brute(), edge_cases(), exact_search_matches_bruteforce(), K, kmer_key(), lcg(), LearnedSa (+16 more)
 
 ### Community 8 - "rescue_prune.rs"
-Cohesion: 0.10
-Nodes (35): available(), band_dp(), band_of(), band_proto(), BComp, bcomps(), bounds(), cge() (+27 more)
+Cohesion: 0.09
+Nodes (36): available(), band_dp(), band_of(), band_proto(), BComp, bcomps(), bounds(), cge() (+28 more)
 
 ### Community 9 - "Roadmap"
 Cohesion: 0.03
-Nodes (58): #44 : la meme table sur AVX-512, plus l'echange de port gratuit (2026-08-09), #46C : le `rowmax` i32 des noyaux u8 x86 passe en u8 (2026-08-09), #48 : les deux leviers faisables ici etaient deja appliques par LLVM (2026-08-08), #50A : la passe inverse bornee par le lemme, 55 a 74 % de lignes en moins pour 0,8 % (2026-08-08), #50B : les fenetres de rescue ne se chevauchent pas, le 15 % n'existe pas (2026-08-08), Aucun aligneur de cette classe ne scale mieux, mesure (2026-08-09), AVX-512 : correct, jamais chronometre, et pourquoi (2026-08-07), Campagne perf : la resolution du suffix array (2026-08-04) (+50 more)
+Nodes (60): #44 : la meme table sur AVX-512, plus l'echange de port gratuit (2026-08-09), #46C : le `rowmax` i32 des noyaux u8 x86 passe en u8 (2026-08-09), #48 : les deux leviers faisables ici etaient deja appliques par LLVM (2026-08-08), #50A : la passe inverse bornee par le lemme, 55 a 74 % de lignes en moins pour 0,8 % (2026-08-08), #50B : les fenetres de rescue ne se chevauchent pas, le 15 % n'existe pas (2026-08-08), Aucun aligneur de cette classe ne scale mieux, mesure (2026-08-09), AVX-512 : ce n'est pas une loterie, la fonctionnalite n'est pas exposee (2026-08-09), AVX-512 : correct, jamais chronometre, et pourquoi (2026-08-07) (+52 more)
 
 ### Community 10 - "main.rs"
-Cohesion: 0.10
-Nodes (14): build_meth(), IndexArgs, resolve_mmi_presets(), run(), Cli, Cmd, Index, Mem (+6 more)
+Cohesion: 0.24
+Nodes (8): Cli, Cmd, Index, Mem, Version, exec_v3(), keep_freed_pages(), main()
 
 ### Community 11 - "across.rs"
 Cohesion: 0.10
-Nodes (26): ALPHABET_SIZE, AMBIG, CELLS, CELLS_HIT, CHAINFLT_NS, COMPARABLE_LEN_FRAC, dump(), enabled() (+18 more)
+Nodes (25): ALPHABET_SIZE, AMBIG, CELLS, CELLS_HIT, CHAINFLT_NS, COMPARABLE_LEN_FRAC, EXTEND_NS, HIT_THRESH (+17 more)
 
 ### Community 12 - "cmd_mem.rs"
 Cohesion: 0.04
-Nodes (27): ALT_DEMOTED, BATCH_READAHEAD, BGZF_COMPRESSION_LEVEL, BGZF_SINK_BUFFER_BYTES, BWA_CIGAR_OP_HARD_CLIP, BWA_CIGAR_OP_SOFT_CLIP, C_ROUND_BIAS, CIGAR_LEN_SHIFT (+19 more)
+Nodes (25): ALT_DEMOTED, BATCH_READAHEAD, BGZF_COMPRESSION_LEVEL, BGZF_SINK_BUFFER_BYTES, BWA_CIGAR_OP_HARD_CLIP, BWA_CIGAR_OP_SOFT_CLIP, C_ROUND_BIAS, CIGAR_LEN_SHIFT (+17 more)
 
-### Community 13 - "path"
-Cohesion: 0.08
-Nodes (36): a_non_utf8_argument_is_an_error_not_a_panic(), assert_refused(), copy_index(), damaged_index_files_are_named(), long_read_mode_carries_the_read_group_and_extra_header(), long_read_mode_refuses_output_it_cannot_write(), mem(), scratch() (+28 more)
+### Community 13 - "bad_input.rs"
+Cohesion: 0.45
+Nodes (11): a_non_utf8_argument_is_an_error_not_a_panic(), assert_refused(), copy_index(), damaged_index_files_are_named(), long_read_mode_carries_the_read_group_and_extra_header(), long_read_mode_refuses_output_it_cannot_write(), mem(), scratch() (+3 more)
 
 ### Community 14 - "steps"
 Cohesion: 0.05
@@ -436,12 +432,12 @@ Cohesion: 0.14
 Nodes (3): enter(), stage_discriminants_are_bucket_indices(), names()
 
 ### Community 17 - "matesw.rs"
-Cohesion: 0.07
-Nodes (44): ACCEPTED, BAND_CELLS, BAND_KERNEL_NS, BAND_OTHER_NS, BAND_R2, BUCKETS, CALL_HIST, CALL_MAX (+36 more)
+Cohesion: 0.06
+Nodes (52): ACCEPTED, BAND_CELLS, BAND_KERNEL_NS, BAND_OTHER_NS, BAND_R2, bucket(), BUCKETS, CALL_HIST (+44 more)
 
 ### Community 18 - "primary.rs"
 Cohesion: 0.08
-Nodes (39): mem_sam_pe(), dump(), EDGES, enabled(), hash_64(), hash_64_is_wang(), ln_int(), MAPQ_MAX (+31 more)
+Nodes (39): dump(), EDGES, enabled(), hash_64(), hash_64_is_wang(), ln_int(), MAPQ_MAX, mapq_q0_uses_seedcov_branch() (+31 more)
 
 ### Community 19 - "steps"
 Cohesion: 0.05
@@ -464,11 +460,11 @@ Cohesion: 0.05
 Nodes (36): defaults, name, runs-on, steps, timeout-minutes, concurrency, cancel-in-progress, group (+28 more)
 
 ### Community 24 - "fmindex.rs"
-Cohesion: 0.08
-Nodes (29): ANY_BASE, COUNT_SPAN_SHIFT, CP_BLOCK_SIZE, CP_MASK, CP_SHIFT, EXT_CALLS, EXT_LINES, fields_x86() (+21 more)
+Cohesion: 0.07
+Nodes (31): ANY_BASE, COUNT_SPAN_SHIFT, CP_BLOCK_SIZE, CP_MASK, CP_SHIFT, dump(), enabled(), EXT_CALLS (+23 more)
 
 ### Community 25 - "cigar.rs"
-Cohesion: 0.08
+Cohesion: 0.09
 Nodes (31): ALREADY_FAST, AMBIG, band_width_trace_enabled(), CALLS, CELLS, CELLS_PROVABLE, CIGAR_OP_DEL, CIGAR_OP_HARD_CLIP (+23 more)
 
 ### Community 26 - "steps"
@@ -476,7 +472,7 @@ Cohesion: 0.06
 Nodes (34): default, description, required, runs-on, steps, timeout-minutes, env, BASES (+26 more)
 
 ### Community 27 - "FmIndex"
-Cohesion: 0.16
+Cohesion: 0.15
 Nodes (4): CpOcc, FmIndex, rows_before(), Smem
 
 ### Community 28 - "3. The pipeline, end to end, following one read"
@@ -492,12 +488,12 @@ Cohesion: 0.16
 Nodes (13): BLOCK, FWD16, FWD_TABLE, integers_match_to_string(), push_int(), push_int_str(), push_qual_rev(), push_seq_fwd() (+5 more)
 
 ### Community 31 - "sw.rs"
-Cohesion: 0.13
-Nodes (28): call(), CANDS, diagonal_tied_by_a_gapped_path_is_still_the_cigar(), exact_match_scores_full_length(), EXC_MAX_V, excursions_cannot_gain(), global_cell(), global_exact_match_is_all_m() (+20 more)
+Cohesion: 0.14
+Nodes (26): CANDS, diagonal_tied_by_a_gapped_path_is_still_the_cigar(), exact_match_scores_full_length(), EXC_MAX_V, excursions_cannot_gain(), global_exact_match_is_all_m(), global_single_deletion(), HIST (+18 more)
 
 ### Community 32 - "ExtendJob"
-Cohesion: 0.20
-Nodes (26): band_order(), band_split(), batched_extend(), batched_extend_scalar(), cell_bound(), clamp_band(), dead_seed(), dedup_jobs() (+18 more)
+Cohesion: 0.18
+Nodes (27): band_order(), band_split(), batched_extend(), batched_extend_scalar(), bucket(), cell_bound(), clamp_band(), dead_seed() (+19 more)
 
 ### Community 33 - "The SIMD DP kernels: what is reachable, and what is already ruled out"
 Cohesion: 0.12
@@ -505,7 +501,7 @@ Nodes (16): An `x86-64-v4` release binary, the AVX-512 tier build (2026-08-27), 
 
 ### Community 34 - "run"
 Cohesion: 0.27
-Nodes (14): batched_regs(), Deferred, dump_regs_enabled(), emit_deferred(), emit_resolved(), finish_se(), finish_se_meth(), forget_index() (+6 more)
+Nodes (14): batched_regs(), count_demoted(), Deferred, dump_regs_enabled(), emit_deferred(), emit_resolved(), finish_se(), finish_se_meth() (+6 more)
 
 ### Community 35 - "fastq.rs"
 Cohesion: 0.12
@@ -516,44 +512,44 @@ Cohesion: 0.12
 Nodes (25): AmbRec, AnnRec, build_bwt_and_samples(), build_index(), build_index_parts(), build_index_with_prefix(), CP_BLOCK_SIZE, DUMMY_CHAR (+17 more)
 
 ### Community 37 - "bwa-mem/src/meth.rs"
-Cohesion: 0.13
-Nodes (16): build_xm(), comment_tokens_reencode_like_htslib(), format_g(), leading_float(), leading_int(), MethEmit, MIN_LONGEST_M_PCT, op() (+8 more)
+Cohesion: 0.14
+Nodes (15): build_xm(), comment_tokens_reencode_like_htslib(), format_g(), leading_float(), leading_int(), MIN_LONGEST_M_PCT, op(), percent_g_matches_c() (+7 more)
 
 ### Community 38 - "global_wave.rs"
 Cohesion: 0.11
 Nodes (20): IOTA, load_table(), shim!, wave_fill!, max_lanes(), PAD, REV, safe() (+12 more)
 
 ### Community 39 - "bwa-extend/src/lib.rs"
-Cohesion: 0.13
-Nodes (20): assert_backend_batch_matches_scalar(), assert_backend_batch_order_invariant(), assert_backend_matches_scalar(), assert_backend_saturation_boundary_matches_scalar(), assert_backend_tie_rule_matches_scalar(), BatchTicket, ExtendJob, fill_scmat_vec() (+12 more)
+Cohesion: 0.21
+Nodes (16): assert_backend_batch_matches_scalar(), assert_backend_batch_order_invariant(), assert_backend_matches_scalar(), assert_backend_saturation_boundary_matches_scalar(), assert_backend_tie_rule_matches_scalar(), ExtendJob, fill_scmat_vec(), LCG_INCREMENT (+8 more)
 
 ### Community 40 - "__m256i"
 Cohesion: 0.19
 Nodes (21): band_epi16(), band_epi8(), band_epu8(), bsl128(), bsl256(), bsl512(), ceq16(), ceq8() (+13 more)
 
 ### Community 41 - "Params"
-Cohesion: 0.20
-Nodes (21): Comp, components(), components_at(), decide(), decide_bands(), decide_counts(), decide_rel(), Decision (+13 more)
+Cohesion: 0.23
+Nodes (19): Comp, components(), components_at(), decide_bands(), decide_counts(), decide_rel(), Decision, Fail (+11 more)
 
 ### Community 42 - "bwa-neon/src/lib.rs"
 Cohesion: 0.12
 Nodes (9): diag_score(), diag_score_matches_scalar(), diag_score_neon(), diag_score_ssse3(), neon_batch_matches_scalar_read_sized(), neon_ungapped_hit_matches_scalar(), NeonBackend, rewrite_jobs() (+1 more)
 
 ### Community 43 - "align_read"
-Cohesion: 0.18
-Nodes (21): Where to look to change X, align_chains(), align_read(), align_read_dedup(), align_read_meth(), align_read_se(), best(), cal_max_gap() (+13 more)
+Cohesion: 0.19
+Nodes (20): discard_enabled(), skip_contained_enabled(), align_chains(), align_read(), align_read_dedup(), align_read_meth(), align_read_se(), best() (+12 more)
 
 ### Community 44 - "mlp_probe.c"
 Cohesion: 0.13
 Nodes (9): now_ns(), pf(), run(), main(), try_alloc(), build(), chase(), main() (+1 more)
 
 ### Community 45 - "Output"
-Cohesion: 0.24
-Nodes (7): bam_header_only_still_produces_a_file(), bam_transcoder_reassembles_split_lines(), Output, Bam, Bgzf, Cram, Plain
+Cohesion: 0.15
+Nodes (11): bam_header_only_still_produces_a_file(), bam_transcoder_reassembles_split_lines(), Output, Bam, Bgzf, Cram, Plain, queue_depth_defaults_to_double_buffering() (+3 more)
 
 ### Community 46 - "prologue"
-Cohesion: 0.18
-Nodes (18): band_s16(), band_u8(), band_u8_range_compare_is_exhaustively_the_two_compares(), bits(), bits16(), epilogue(), hmax(), hmin() (+10 more)
+Cohesion: 0.19
+Nodes (19): band_s16(), band_u8(), band_u8_range_compare_is_exhaustively_the_two_compares(), bits(), bits16(), epilogue(), hmax(), hmin() (+11 more)
 
 ### Community 47 - "fwd_local_sw_batch"
 Cohesion: 0.18
@@ -561,7 +557,7 @@ Nodes (29): prefers_wide_x86(), avx2_matesw_i16_matches_scalar(), avx2_matesw_u8
 
 ### Community 48 - "batched_align"
 Cohesion: 0.13
-Nodes (21): batched_align(), batched_mate_rescue(), batched_mate_rescue_lazy(), bucket(), count_outcome(), dump(), enabled(), full_sw_cheaper() (+13 more)
+Nodes (21): batched_align(), batched_ksw_align2(), batched_mate_rescue(), batched_mate_rescue_lazy(), full_sw_cheaper(), KswJob, mate_rescue_long_mate_start_is_exact(), mate_rescue_meth_relation_prune_is_exact() (+13 more)
 
 ### Community 49 - "updates"
 Cohesion: 0.10
@@ -572,32 +568,32 @@ Cohesion: 0.10
 Nodes (20): if, runs-on, steps, GH_TOKEN, PR_URL, jobs, auto-merge, name (+12 more)
 
 ### Community 51 - "tiny"
-Cohesion: 0.16
-Nodes (12): backward_search_counts_match_naive(), get_sa_matches_sais_and_is_permutation(), rc_unpack_equals_base_by_base(), sa_samples_match_the_file(), text_match_equals_base_by_base(), tiny(), unpack_pac_base(), unpack_pac_range() (+4 more)
+Cohesion: 0.18
+Nodes (9): get_sa_matches_sais_and_is_permutation(), rc_unpack_equals_base_by_base(), text_match_equals_base_by_base(), unpack_pac_base(), unpack_pac_range(), unpack_pac_range_append(), unpack_pac_range_append_rev(), unpack_pac_range_into() (+1 more)
 
 ### Community 52 - "steps"
 Cohesion: 0.10
 Nodes (19): concurrency, cancel-in-progress, group, RUSTFLAGS, jobs, static-openmp, name, on (+11 more)
 
 ### Community 53 - "sais.rs"
-Cohesion: 0.20
-Nodes (18): bucket_ends(), bucket_starts(), check(), check_inplace(), EMPTY, IEMPTY, induce(), inplace_known_strings() (+10 more)
+Cohesion: 0.09
+Nodes (33): main(), report(), run_one(), with_sentinel(), main(), bucket_ends(), bucket_ends_i(), bucket_starts() (+25 more)
 
 ### Community 54 - "Record"
 Cohesion: 0.22
 Nodes (3): every_compression_yields_the_same_records(), Record, RecordStream
 
 ### Community 55 - "run_staged"
-Cohesion: 0.20
-Nodes (15): contains(), discard_contained(), interferes(), judge(), KeptIndex, .BUCKET_SHIFT, .HBITS, .MAX_BUCKET_WALK (+7 more)
+Cohesion: 0.15
+Nodes (17): contains(), discard_contained(), interferes(), judge(), KeptIndex, .BUCKET_SHIFT, .HBITS, .MAX_BUCKET_WALK (+9 more)
 
 ### Community 56 - "FwdJob"
 Cohesion: 0.31
 Nodes (19): enc_bases(), extract_group(), fastcol_enabled(), fwd_local_sw_avx2_i16(), fwd_local_sw_avx2_u8_impl(), fwd_local_sw_avx512_i16(), fwd_local_sw_avx512_u8_impl(), fwd_local_sw_neon() (+11 more)
 
 ### Community 57 - "MemAlnReg"
-Cohesion: 0.19
-Nodes (17): grow_one(), infer_dir_orientations(), insert_settled_view(), insert_settled_view_equals_insert_into_settled(), matesw_apply(), mem_infer_dir(), region(), RegionView (+9 more)
+Cohesion: 0.25
+Nodes (16): MemAlnReg, grow_one(), insert_settled_view(), insert_settled_view_equals_insert_into_settled(), matesw_apply(), region(), RegionView, settle_order() (+8 more)
 
 ### Community 58 - "env"
 Cohesion: 0.21
@@ -612,16 +608,16 @@ Cohesion: 0.11
 Nodes (18): 1. Les marches du tableau de suffixes, 2. Les jobs de programmation dynamique, #44 est fini : la partie A vaut +11,4 % mesures, la partie B ne vaut rien (2026-08-26), Ce que la meme recherche a elimine, L'ecart wgsim x86, enfin attribue etage par etage (2026-08-19), L'enquete est close : l'anomalie scalaire etait la plateforme (2026-08-20), L'enquete ksw_global2, hypothese par hypothese (2026-08-20), La bande resserree est le defaut, et le match contre le fork bascule (2026-08-20) (+10 more)
 
 ### Community 61 - "ksw_align2"
-Cohesion: 0.15
-Nodes (16): ksw_align2(), KswAlignResult, bwa_matrix(), hyalite_scoring(), LANES, local_sw_score_matches_independent_implementation(), oracle_score(), oracle_with_score2() (+8 more)
+Cohesion: 0.20
+Nodes (11): ksw_align2(), KswAlignResult, bwa_matrix(), hyalite_scoring(), LANES, local_sw_score_matches_independent_implementation(), oracle_score(), oracle_with_score2() (+3 more)
 
 ### Community 62 - "README.md"
 Cohesion: 0.22
 Nodes (9): Architecture, Branches and releases, Build, test, gates, Contributing, Current status (parity), Dependency updates, What this is, Where the NEON work plugs in (phase 9a) (+1 more)
 
 ### Community 63 - "opt.rs"
-Cohesion: 0.08
-Nodes (24): The gates that exist, AltLift, AltLift1, ALL, ALPHABET_SIZE, AMBIGUOUS_BASE_SCORE, defaults_match_bwa_mem2(), fill_scmat() (+16 more)
+Cohesion: 0.09
+Nodes (23): The gates that exist, AltLift, AltLift1, ALL, ALPHABET_SIZE, AMBIGUOUS_BASE_SCORE, defaults_match_bwa_mem2(), fill_scmat() (+15 more)
 
 ### Community 64 - "Prioritized levers"
 Cohesion: 0.12
@@ -640,8 +636,8 @@ Cohesion: 0.07
 Nodes (33): Chem, EmSeq, chem_names(), Taps, conversion_follows_read_number(), convert_codes(), converted_fasta_is_uppercased_and_wrapped(), matrices_free_only_the_chemistry() (+25 more)
 
 ### Community 68 - "bwa-mem/src/alt_lift.rs"
-Cohesion: 0.09
-Nodes (40): ALT_BW_MAX, bed_footprint_overlap(), CAN_REPLACE, CANNOT_REPLACE, cigar_parse_rules(), drop_unlifted(), ExcludeBed, excluded_footprint() (+32 more)
+Cohesion: 0.10
+Nodes (39): ALT_BW_MAX, bed_footprint_overlap(), CAN_REPLACE, CANNOT_REPLACE, cigar_parse_rules(), drop_unlifted(), ExcludeBed, excluded_footprint() (+31 more)
 
 ### Community 69 - "Who else is making BWA-MEM fast, and what of it applies here"
 Cohesion: 0.25
@@ -664,8 +660,8 @@ Cohesion: 0.28
 Nodes (7): duplicate_pos_keeps_klib_order(), getp_aux(), KbTree, lower_picks_last_entry_below(), MAX_KEYS, Node, splits_preserve_order_and_lookup()
 
 ### Community 74 - "ksw_global2_scalar"
-Cohesion: 0.31
-Nodes (6): wave16_matches_scalar(), ksw_global2_scalar(), push_cigar(), query_profile_row(), query_profile_ssse3(), RunCigar
+Cohesion: 0.29
+Nodes (7): wave16_matches_scalar(), global_cell(), global_mid_rows(), GlobalGaps, ksw_global2_scalar(), push_cigar(), RunCigar
 
 ### Community 75 - "bench-x86.yml"
 Cohesion: 0.13
@@ -683,17 +679,17 @@ Nodes (7): add(), count_batch(), dump(), enabled(), measure(), region(), worker(
 Cohesion: 0.19
 Nodes (10): append_comment(), append_rg_tag(), COPY_COMMENT, copy_comment(), escape(), escape_keeps_utf8_bytes(), MAX_RG_ID_BUFFER, RG_ID (+2 more)
 
-### Community 79 - "sais_rec"
-Cohesion: 0.44
-Nodes (6): bucket_ends_i(), bucket_starts_i(), induce_i(), lms_eq(), sais_rec(), TypeBits
+### Community 79 - "mem_sam_pe"
+Cohesion: 0.14
+Nodes (25): bns_fetch_seq(), bns_fetch_seq_into(), cal_sub(), dump_pestat(), erfc(), infer_dir_orientations(), matesw_collect(), mem_infer_dir() (+17 more)
 
 ### Community 80 - "sam.rs"
 Cohesion: 0.26
 Nodes (10): alt_contig_sq_line_carries_ah(), header_has_no_hd_and_exact_sq(), header_inserts_rg_and_hdr_lines(), SAM_MISSING, SqRecord, unmapped_missing_qual_is_star(), unmapped_record_shape(), write_header() (+2 more)
 
 ### Community 81 - "mem_gen_alt"
-Cohesion: 0.21
-Nodes (14): get_pri_idx(), hit_counts(), mem_gen_alt(), near_primary_alternate_grouped_distant_one_dropped(), reg(), too_many_hits_drops_all_of_that_primary(), xa_group(), XaTags (+6 more)
+Cohesion: 0.30
+Nodes (8): get_pri_idx(), hit_counts(), mem_gen_alt(), near_primary_alternate_grouped_distant_one_dropped(), reg(), too_many_hits_drops_all_of_that_primary(), xa_group(), XaTags
 
 ### Community 82 - "bench-arm.yml"
 Cohesion: 0.14
@@ -707,9 +703,9 @@ Nodes (14): max_threads, read_pairs, run_graviton, default, description, require
 Cohesion: 0.14
 Nodes (14): default, description, type, dry_run, tag, on, pull_request, push (+6 more)
 
-### Community 85 - "bntseq.rs"
-Cohesion: 0.17
-Nodes (11): BntSeq, comment_is_what_the_c_reads_back_from_ann(), fmt_err(), intv2rid_agrees_with_two_searches(), next_parse(), parse_amb(), parse_ann(), parses_committed_tiny_index() (+3 more)
+### Community 85 - "BntSeq"
+Cohesion: 0.19
+Nodes (6): Amb, BntSeq, Contig, intv2rid_agrees_with_two_searches(), rid_buckets_agree_with_the_search(), SEED_JUMP_DEPTH
 
 ### Community 86 - "seedflt.rs"
 Cohesion: 0.26
@@ -728,12 +724,12 @@ Cohesion: 0.23
 Nodes (13): steps, BASE_REF, READ_PAIRS, REQUIRE_AVX512_E2E, VARIANT_CPUS, steps, steps, env (+5 more)
 
 ### Community 90 - "hugepage.rs"
-Cohesion: 0.26
-Nodes (8): advise_hugepage(), disabled(), MADV_HUGEPAGE, madvise(), page_aligned_range(), page_aligned_range_rounds_inward(), SC_PAGESIZE, sysconf()
+Cohesion: 0.21
+Nodes (9): seed_jump_level_off(), advise_hugepage(), disabled(), MADV_HUGEPAGE, madvise(), page_aligned_range(), page_aligned_range_rounds_inward(), SC_PAGESIZE (+1 more)
 
-### Community 91 - "Stage"
-Cohesion: 0.40
-Nodes (5): Stage, Kept, Pending, Purged, Undecided
+### Community 91 - "SyncAsAsync<B>"
+Cohesion: 0.17
+Nodes (5): BatchTicket, ScalarBackend, SwBackend, SwBackendAsync, SyncAsAsync<B>
 
 ### Community 92 - "unwrap_multiline_fastq"
 Cohesion: 0.29
@@ -743,9 +739,9 @@ Nodes (4): unwrap_multiline_fastq(), unwrap_rewrites_wrapped_records(), UnwrapFa
 Cohesion: 0.17
 Nodes (11): Differences from bwa-mem3 0.18, How it aligns, Index, Methylation mode (`--meth`), Options, Output, Run through Bismark, Speed (+3 more)
 
-### Community 94 - "instant"
-Cohesion: 0.27
-Nodes (6): main(), report(), run_one(), with_sentinel(), main(), suffix_array_inplace()
+### Community 94 - "bntseq.rs"
+Cohesion: 0.25
+Nodes (9): ann_must_tile_the_reference(), comment_is_what_the_c_reads_back_from_ann(), fmt_err(), next_parse(), parse_amb(), parse_ann(), parses_committed_tiny_index(), RID_BUCKET_SHIFT (+1 more)
 
 ### Community 95 - "Deep research: is there an unexplored exact speedup? (2026-07-29)"
 Cohesion: 0.18
@@ -771,13 +767,13 @@ Nodes (10): concurrency, cancel-in-progress, group, jobs, pgo-x86, name, default
 Cohesion: 0.16
 Nodes (10): build_mmi(), load_or_build_index(), map_batch(), mmi_path(), preset_for(), preset_slug(), rammap_version(), reference_fasta() (+2 more)
 
-### Community 102 - "star_vs_fm.rs"
-Cohesion: 0.31
-Nodes (7): fwd_ext(), K, main(), now(), prefetch(), QLEN, W
+### Community 102 - "instant"
+Cohesion: 0.07
+Nodes (27): bin_sort(), main(), pass(), W, fwd_ext(), K, main(), now() (+19 more)
 
-### Community 103 - ".load"
-Cohesion: 0.27
-Nodes (6): load_refuses_truncated_or_mixed_files(), rd_i64(), read_at_parallel(), read_exact_at(), seed_jump_level_off(), sibling()
+### Community 103 - "bwa-diff/src/lib.rs"
+Cohesion: 0.25
+Nodes (8): compare(), Divergence, FLAG_LAST_SEGMENT, FLAG_SECONDARY, FLAG_SUPPLEMENTARY, parse_primary(), Rec, Report
 
 ### Community 104 - "FastqReader"
 Cohesion: 0.18
@@ -803,13 +799,13 @@ Nodes (10): AVX2_ARM, BASE_REF, REQUIRE_AVX512, steps, env, if, name, run (+2 mo
 Cohesion: 0.22
 Nodes (7): A. Setup, 🧩 Advanced Concepts & Libraries, B. Build & Deployment, C. Testing & Validation Gates, 🏗️ Code Architecture (Big Picture), 🎯 Core Purpose, 🛠️ Development Workflow & Commands
 
-### Community 110 - "sel"
-Cohesion: 0.40
-Nodes (4): sel(), s2_rows_neon16(), score2_lanes(), Score2Args
+### Community 110 - "mem_aln2sam"
+Cohesion: 0.20
+Nodes (7): Where to look to change X, format_pa(), MemAln, MethEmit, add_cigar(), get_rlen(), mem_aln2sam()
 
 ### Community 111 - ".backward_ext"
-Cohesion: 0.28
-Nodes (6): dump(), enabled(), forward_ext_equals_swapped_backward(), konly_backward_step_equals_full(), seed_jump_table_equals_the_forward_walk(), SeedJump
+Cohesion: 0.31
+Nodes (7): backward_search_counts_match_naive(), forward_ext_equals_swapped_backward(), konly_backward_step_equals_full(), sa_samples_match_the_file(), seed_jump_table_equals_the_forward_walk(), SeedJump, tiny()
 
 ### Community 112 - "rand48.rs"
 Cohesion: 0.31
@@ -821,7 +817,7 @@ Nodes (6): gzip_threads(), InflatedBlocks, open_reader(), parsed(), spawn_inflat
 
 ### Community 114 - "rescue_band.rs"
 Cohesion: 0.09
-Nodes (19): copy_fast(), fill_fast(), Band, COMP_CAP, DEAD, fit(), HZ, Job (+11 more)
+Nodes (21): copy_fast(), fill_fast(), avx512_bands_reproduce_ksw_align2(), Band, bands_reproduce_ksw_align2(), COMP_CAP, DEAD, fit() (+13 more)
 
 ### Community 115 - "Global Constraints"
 Cohesion: 0.22
@@ -864,7 +860,7 @@ Cohesion: 0.42
 Nodes (8): check(), check_bgzf(), check_f(), check_longread(), check_o(), check_primary5(), check_shapes(), opt_parity.sh script
 
 ### Community 125 - "global_icount.rs"
-Cohesion: 0.39
+Cohesion: 0.33
 Nodes (4): full_band(), mat(), tightened(), ksw_global2()
 
 ### Community 126 - "Error"
@@ -920,12 +916,8 @@ Cohesion: 0.25
 Nodes (7): BINDGEN_EXTRA_CLANG_ARGS, CFLAGS, CPPFLAGS, LDFLAGS, LIBCLANG_PATH, RUSTFLAGS, build.sh script
 
 ### Community 140 - "unpack16"
-Cohesion: 0.33
-Nodes (4): unpack16(), unpack64(), unpack_fwd_neon(), unpack_pac_rev_neon()
-
-### Community 141 - "seq_emit_bench.rs"
-Cohesion: 0.38
-Nodes (5): BLOCK, FWD, main(), push_as_chunks(), push_chunks_exact()
+Cohesion: 0.21
+Nodes (9): fields_x86(), unpack16(), unpack16_x86(), unpack64(), unpack64_x86(), unpack_fwd_neon(), unpack_fwd_ssse3(), unpack_pac_rev_neon() (+1 more)
 
 ### Community 142 - "Tier"
 Cohesion: 0.29
@@ -983,21 +975,21 @@ Nodes (5): load1(), run(), say(), giab_publication.sh script, wait_quiet()
 Cohesion: 0.33
 Nodes (5): Apple Silicon memory-subsystem probes, `mlp_probe.c` — what the memory system actually delivers, `superpage_probe.c` — are huge pages available?, ⚠️ The trap this probe was built to catch, `tlb_probe.c` — the TLB hierarchy and its cost
 
-### Community 156 - "hybrid_bench.rs"
-Cohesion: 0.53
-Nodes (4): load_sa(), main(), nt4(), read_fastq()
+### Community 156 - "path"
+Cohesion: 0.24
+Nodes (5): EXIT_USAGE_OR_IO, main(), MAX_EXAMPLES, tiny_dir(), tiny_index_is_byte_identical()
 
-### Community 157 - "bwt_binning.rs"
-Cohesion: 0.53
-Nodes (4): bin_sort(), main(), pass(), W
+### Community 157 - "batch_count.rs"
+Cohesion: 0.57
+Nodes (7): batch_count_respects_verbosity(), repo_root(), reports_batch_count_on_stderr(), run_mem(), write_reads(), zero_k_and_zero_t_use_the_default_batch(), zero_threads_and_zero_k_use_the_default_batch_size()
 
-### Community 158 - "bwa-index/src/lib.rs"
-Cohesion: 0.33
-Nodes (3): Amb, Contig, SEED_JUMP_DEPTH
+### Community 158 - "cmd_index.rs"
+Cohesion: 0.48
+Nodes (4): build_meth(), IndexArgs, resolve_mmi_presets(), run()
 
-### Community 159 - "ByteStr"
-Cohesion: 0.25
-Nodes (3): ByteStr, IntSlice, IntStr
+### Community 159 - "batch_overlap.rs"
+Cohesion: 0.57
+Nodes (5): align(), paired_end_output_is_identical_with_and_without_the_overlap(), repo_root(), single_end_output_is_identical_with_and_without_the_overlap(), write_reads()
 
 ### Community 161 - "RowMax"
 Cohesion: 0.33
@@ -1049,23 +1041,19 @@ Nodes (6): Deux zeros, consignes, La sonde `stage_time` cachait 95 % du run, Le 
 
 ### Community 173 - "run_pe"
 Cohesion: 0.22
-Nodes (9): batch_overlap_enabled(), count_demoted(), guided_bounds(), guided_chunks_tile_the_batch_and_keep_their_order(), PeBatch, rescue_pairs_override(), rescue_pairs_per_chunk(), run_in_order() (+1 more)
+Nodes (9): batch_overlap_enabled(), guided_bounds(), guided_chunks_tile_the_batch_and_keep_their_order(), pair_oa(), PeBatch, rescue_pairs_override(), rescue_pairs_per_chunk(), run_in_order() (+1 more)
 
 ### Community 174 - "align_reads_batched_inner"
-Cohesion: 0.23
-Nodes (10): align_reads_batched(), align_reads_batched_inner(), align_reads_batched_meth(), batched_across_reads_equals_per_read(), discard_enabled(), prefetch_smems(), repeat_skip_enabled(), skip_contained_enabled() (+2 more)
+Cohesion: 0.25
+Nodes (14): align_reads_batched(), align_reads_batched_inner(), align_reads_batched_meth(), batched_across_reads_equals_per_read(), dump(), enabled(), measure(), meth_seed_score() (+6 more)
 
 ### Community 176 - "load_dump"
-Cohesion: 0.18
-Nodes (15): avx512_bands_reproduce_ksw_align2(), bands_reproduce_ksw_align2(), band_t1_bench(), batched_mate_rescue_keeps_every_consumed_field(), decisions_reproduce_ksw_align2(), load_dump(), naive_counts(), neon_counts_equal_scalar_counts() (+7 more)
-
-### Community 177 - "score_sort_bench.rs"
-Cohesion: 0.47
-Nodes (4): key_u128(), key_u64x2(), main(), Row
+Cohesion: 0.22
+Nodes (14): band_t1_bench(), batched_mate_rescue_keeps_every_consumed_field(), decide(), decisions_reproduce_ksw_align2(), load_dump(), naive_counts(), neon_counts_equal_scalar_counts(), params_match_the_lemma_at_known_scorings() (+6 more)
 
 ### Community 178 - "run"
-Cohesion: 0.18
-Nodes (11): check_alt_project(), extra_header_lines(), load_alt_project(), MemArgs, queue_depth_defaults_to_double_buffering(), queue_depths(), report_demoted(), run() (+3 more)
+Cohesion: 0.27
+Nodes (9): check_alt_project(), extra_header_lines(), insert_size_refuses_bad_values_and_trailing_junk(), load_alt_project(), MemArgs, parse_insert_size(), report_demoted(), run() (+1 more)
 
 ### Community 180 - "piece16"
 Cohesion: 0.40
@@ -1166,10 +1154,6 @@ Nodes (4): align(), call(), score(), giab_happy.sh script
 ### Community 204 - "graviton_setup.sh"
 Cohesion: 0.60
 Nodes (4): have(), MAMBA_ROOT_PREFIX, say(), graviton_setup.sh script
-
-### Community 205 - "unpack_bench.rs"
-Cohesion: 1.00
-Nodes (3): main(), unpack_scalar(), unpack_vector()
 
 ### Community 206 - "Bases"
 Cohesion: 0.50
@@ -1387,10 +1371,6 @@ Nodes (7): performance_core_count(), performance_core_count_is_never_zero(), BYT
 Cohesion: 0.22
 Nodes (9): Stage, Align, DedupPrep, Deinterleave, Pestat, Rescue, SamEmit, WaitRead (+1 more)
 
-### Community 296 - "reference"
-Cohesion: 0.40
-Nodes (5): block_walk_equals_the_byte_walk(), integer_clamp_matches_the_double_one(), mismatch_scan_equals_the_byte_loop(), reference(), ungapped_walk_equals_the_column_loop()
-
 ### Community 299 - "What is left to make this faster, at 2026, under byte-identity"
 Cohesion: 0.29
 Nodes (7): 1. The build, not the code (largest, and packaging-only), 2. Only 40% of the rescue kernel's own throughput reaches the pipeline on x86, 3. The extension kernel costs 2.0 operations per cell, the rescue kernel 0.95, Ranked, what to do, What 2026 published, and what of it survives the constraint, What is left to make this faster, at 2026, under byte-identity, Where our own numbers say the remaining upside is
@@ -1420,24 +1400,24 @@ Cohesion: 0.67
 Nodes (3): Measuring in Nils's actual regime: we are TIED at `-t16`, not ahead, Two hypotheses for the `-t16` loss, both tested, both dead tonight, Why this machine cannot settle it
 
 ## Knowledge Gaps
-- **94 isolated node(s):** `Ascii`, `Codes`, `Packed`, `Appended`, `Contained` (+89 more)
-  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 1600 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
-- **64 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
+- **94 isolated node(s):** `Bwd`, `Done`, `Fwd`, `Jump`, `JumpB` (+89 more)
+  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 1603 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
+- **65 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
 - **Why does `ARCHITECTURE` connect `3. The pipeline, end to end, following one read` to `README.md`?**
-  _High betweenness centrality (0.143) - this node is a cross-community bridge._
+  _High betweenness centrality (0.160) - this node is a cross-community bridge._
 - **Are the 2 inferred relationships involving `Params` (e.g. with `batched_align()` and `prune_params()`) actually correct?**
   _`Params` has 2 INFERRED edges - model-reasoned connections that need verification._
-- **What connects `Ascii`, `Codes`, `Packed` to the rest of the system?**
+- **What connects `Bwd`, `Done`, `Fwd` to the rest of the system?**
   _94 weakly-connected nodes found - possible documentation gaps or missing edges._
 - **Should `bwa-seed/src/lib.rs` be split into smaller, more focused modules?**
   _Cohesion score 0.05212716222533895 - nodes in this community are weakly interconnected._
-- **Why does `6. How to work on this safely` connect `3. The pipeline, end to end, following one read` to `align_read`, `opt.rs`?**
-  _High betweenness centrality (0.124) - this node is a cross-community bridge._
+- **Why does `6. How to work on this safely` connect `3. The pipeline, end to end, following one read` to `mem_aln2sam`, `opt.rs`?**
+  _High betweenness centrality (0.137) - this node is a cross-community bridge._
 - **Should `bwa-chain/src/lib.rs` be split into smaller, more focused modules?**
   _Cohesion score 0.06190476190476191 - nodes in this community are weakly interconnected._
-- **Why does `Where to look to change X` connect `align_read` to `bwa-seed/src/lib.rs`, `build_opt`, `mem_gen_alt`, `run`, `primary.rs`, `3. The pipeline, end to end, following one read`?**
-  _High betweenness centrality (0.092) - this node is a cross-community bridge._
+- **Why does `Where to look to change X` connect `mem_aln2sam` to `bwa-seed/src/lib.rs`, `build_opt`, `align_read`, `primary.rs`, `run`, `3. The pipeline, end to end, following one read`?**
+  _High betweenness centrality (0.094) - this node is a cross-community bridge._
