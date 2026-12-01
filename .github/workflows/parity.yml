@@ -16,6 +16,8 @@ on:
       - main
       - dev
   pull_request:
+  # The merge queue on `dev` waits for `option-parity` on the merge group, not on the PR head.
+  merge_group:
   # Weekly, and deliberately aimed at the pool that sometimes has AVX-512. A dispatch-only capability
   # is a capability nobody uses: this way, roughly one scheduled run in six lands on a host with
   # `avx512bw` and covers the 512-bit dispatch for free, and the ones that do not are an ordinary
