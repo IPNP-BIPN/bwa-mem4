@@ -825,7 +825,7 @@ fn bwt_at(packed: &[i64], i: usize) -> u8 {
 ///   empty suffix has no predecessor. Mirrors `FMI_search.cpp:170-199`. Length `n`; the tail past
 ///   the last full checkpoint block keeps [`DUMMY_CHAR`], the C's aligned-buffer padding.
 /// * `sentinel_index`: the unique ROW (not position) with `sa[i] == 0`.
-/// * `sa_samples[k] = sa[8k]`, `sa_count` of them (see [`SA_SAMPLE_STRIDE`]).
+/// * `(sa_ls_word, sa_ms_byte)[k]`: `sa[8k]` split 40-bit, `sa_count` of them (see [`SA_SAMPLE_STRIDE`]).
 ///
 /// # Parameters
 ///
@@ -964,11 +964,12 @@ fn build_bwt_and_samples(bref: Vec<u8>, n: usize, sa_count: usize) -> Result<FmP
     debug_assert_eq!(n, two_l + 1);
 
     let mut bwt = vec![DUMMY_CHAR; n];
-    let mut sa_samples = vec![0i64; sa_count];
+    let mut sa_ls_word = vec![0u32; sa_count];
+    let mut sa_ms_byte = vec![0u8; sa_count];
     // Row 0 is the empty suffix: `sa[0] = 2L != 0`, so it is NOT the sentinel row, and its
     // preceding character is the last base of the 2L reference.
     bwt[0] = bref[two_l - 1];
-    sa_samples[0] = two_l as i64;
+    (sa_ls_word[0], sa_ms_byte[0]) = split_sa_sample(two_l as i64);
 
     // `-1` means "not seen yet"; the assert below turns a constructor that never emits row 0 into a
     // build failure rather than a silently wrong index.
@@ -987,7 +988,10 @@ fn build_bwt_and_samples(bref: Vec<u8>, n: usize, sa_count: usize) -> Result<FmP
             bref[(sa_value - 1) as usize]
         };
         if row.is_multiple_of(SA_SAMPLE_STRIDE) {
-            sa_samples[row / SA_SAMPLE_STRIDE] = sa_value;
+            (
+                sa_ls_word[row / SA_SAMPLE_STRIDE],
+                sa_ms_byte[row / SA_SAMPLE_STRIDE],
+            ) = split_sa_sample(sa_value);
         }
         row += 1;
         Ok(())
@@ -1011,11 +1015,10 @@ fn build_bwt_and_samples(bref: Vec<u8>, n: usize, sa_count: usize) -> Result<FmP
         }
         *w = i64::from_le_bytes(symbols);
     });
-    let mut samples = vec![0u8; 5 * nb];
-    let (ms, ls) = samples.split_at_mut(nb);
-    for ((&v, m), l) in sa_samples.iter().zip(ms).zip(ls.chunks_mut(4)) {
-        *m = ((v as u64 >> 32) & 0xFF) as u8;
-        l.copy_from_slice(&((v as u64 & 0xFFFF_FFFF) as u32).to_le_bytes());
+    let mut samples = sa_ms_byte;
+    samples.reserve(4 * nb);
+    for w in sa_ls_word {
+        samples.extend_from_slice(&w.to_le_bytes());
     }
     Ok(FmParts {
         buf,
@@ -1023,6 +1026,14 @@ fn build_bwt_and_samples(bref: Vec<u8>, n: usize, sa_count: usize) -> Result<FmP
         sentinel_index,
         samples,
     })
+}
+
+/// A sampled SA value (a 2L-space POSITION) as the format's low u32 and high byte (`int8_t` in the
+/// C; bit 39 is never set at genome scale).
+#[cfg(feature = "capsa")]
+fn split_sa_sample(v: i64) -> (u32, u8) {
+    let v = v as u64;
+    ((v & 0xFFFF_FFFF) as u32, ((v >> 32) & 0xFF) as u8)
 }
 
 /// `.bwt.2bit.64`: `[ref_seq_len:i64 | count[5]:i64 | CP_OCC[] | sa_ms_byte[]:i8 | sa_ls_word[]:u32
@@ -1162,7 +1173,7 @@ fn write_fm_index(path: &Path, bref: Vec<u8>) -> Result<()> {
     // them: the BWT (`bwt[i] = 4 (sentinel) if sa[i]==0 else bref[sa[i]-1]`; the textbook transform,
     // where row `i` ends with the character PRECEDING suffix `sa[i]` and `sa[i]==0` has no predecessor,
     // mirroring `FMI_search.cpp:170-199`); `sentinel_index`, the unique ROW whose suffix starts at
-    // position 0; and `sa_samples[k] = sa[8k]`. The default array backend materializes the full SA and
+    // position 0; and the samples `sa[8k]`. The default array backend materializes the full SA and
     // fills these in parallel; the `capsa` streaming backend fills them row-by-row from CaPS-SA's
     // external-memory emit callback, so the 8-byte-per-row SA is never resident (only `bwt`, at 1
     // byte/row). Both backends produce byte-identical output (a suffix array is UNIQUE). `bwt` is
