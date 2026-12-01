@@ -16,6 +16,8 @@ on:
       - main
       - dev
   pull_request:
+  # The merge queue on `dev` waits for `build-test` on the merge group, not on the PR head.
+  merge_group:
   schedule:
     - cron: "0 6 * * 1"  # Mondays 06:00 UTC
   workflow_dispatch:
