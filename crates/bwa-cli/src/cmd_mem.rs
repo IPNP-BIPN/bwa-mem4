@@ -1657,6 +1657,11 @@ impl Write for Output {
     }
 }
 
+fn extension_is(path: &Path, want: &str) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(want))
+}
+
 impl Output {
     /// Open the output sink. `None` writes uncompressed SAM to stdout; a path with a `.gz`/`.bgz`
     /// suffix writes BGZF compressed in parallel on `threads` workers; `.bam`/`.cram` write binary
@@ -1691,11 +1696,7 @@ impl Output {
             Some(path) => {
                 // Binary formats first, by the same case-insensitive suffix rule as `.gz` below, and
                 // before the `File::create` further down: htslib must be the one to open the file.
-                let ext_is = |want: &str| {
-                    path.extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case(want))
-                };
-                if ext_is("bam") || ext_is("cram") {
+                if extension_is(path, "bam") || extension_is(path, "cram") {
                     // Refused rather than quietly written as SAM text under a binary name, which
                     // would hand back a file every downstream tool rejects.
                     #[cfg(not(feature = "hts-output"))]
@@ -1706,7 +1707,7 @@ impl Output {
                         path.display()
                     );
                     #[cfg(feature = "hts-output")]
-                    let want_cram = ext_is("cram");
+                    let want_cram = extension_is(path, "cram");
                     // Refused up front rather than at the first record: CRAM stores SEQ as a diff
                     // against the reference, so without one there is nothing to write.
                     #[cfg(feature = "hts-output")]
@@ -1739,9 +1740,7 @@ impl Output {
                 }
                 // Whether the caller asked for BGZF, decided purely from the suffix (case-insensitive
                 // `.gz`/`.bgz`), as bgzip and samtools do. There is no explicit flag for it.
-                let want_bgzf = path.extension().is_some_and(|ext| {
-                    ext.eq_ignore_ascii_case("gz") || ext.eq_ignore_ascii_case("bgz")
-                });
+                let want_bgzf = extension_is(path, "gz") || extension_is(path, "bgz");
                 // Created before the branch so both paths share the truncate-or-fail behaviour.
                 let file = std::fs::File::create(path)?;
                 if want_bgzf {
@@ -2240,6 +2239,115 @@ fn extra_header_lines(args: &MemArgs) -> anyhow::Result<Vec<String>> {
     Ok(hdr_parts)
 }
 
+/// The local path HTSlib will open after applying its filename syntax.
+fn hts_local_path(path: &Path) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+        let mut bytes = path.as_os_str().as_bytes();
+        if let Some(at) = bytes
+            .windows(b"##idx##".len())
+            .position(|window| window == b"##idx##")
+        {
+            bytes = &bytes[..at];
+        }
+        if let Some(rest) = bytes.strip_prefix(b"file://localhost") {
+            if rest.starts_with(b"/") {
+                bytes = rest;
+            }
+        } else if let Some(rest) = bytes.strip_prefix(b"file://") {
+            if rest.starts_with(b"/") {
+                bytes = rest;
+            }
+        }
+        PathBuf::from(std::ffi::OsString::from_vec(bytes.to_vec()))
+    }
+    #[cfg(not(unix))]
+    {
+        let mut text = path.to_string_lossy().into_owned();
+        if let Some(at) = text.find("##idx##") {
+            text.truncate(at);
+        }
+        if let Some(rest) = text.strip_prefix("file://localhost") {
+            if rest.starts_with('/') {
+                text = rest.to_owned();
+            }
+        } else if let Some(rest) = text.strip_prefix("file://") {
+            if rest.starts_with('/') {
+                text = rest.to_owned();
+            }
+        }
+        #[cfg(windows)]
+        if text.as_bytes().get(2) == Some(&b':')
+            && text.as_bytes().first() == Some(&b'/')
+            && text.as_bytes().get(3) == Some(&b'/')
+        {
+            text.remove(0);
+        }
+        PathBuf::from(text)
+    }
+}
+
+/// Whether two existing paths refer to the same file.
+fn same_file(
+    left_path: &Path,
+    left: &std::fs::Metadata,
+    right_path: &Path,
+    right: &std::fs::Metadata,
+) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = (left_path, right_path);
+        Ok(left.dev() == right.dev() && left.ino() == right.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (left, right);
+        Ok(left_path.canonicalize()? == right_path.canonicalize()?)
+    }
+}
+
+/// Refuse an existing `-o` that is one of the read inputs before any output path can truncate it.
+/// This prevents accidental aliases in a stable filesystem namespace. It does not synchronize with
+/// another process replacing either path between this check and the later open.
+fn reject_output_read_alias(args: &MemArgs) -> anyhow::Result<()> {
+    let Some(output) = args.output.as_deref() else {
+        return Ok(());
+    };
+    let effective_output = if extension_is(output, "bam") || extension_is(output, "cram") {
+        hts_local_path(output)
+    } else {
+        output.to_path_buf()
+    };
+    let output_meta = match std::fs::metadata(&effective_output) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => anyhow::bail!(
+            "-o {}: cannot inspect the existing output: {e}",
+            output.display()
+        ),
+    };
+
+    for reads in std::iter::once(args.reads.as_path()).chain(args.reads2.as_deref()) {
+        // `-` is the documented stdin sentinel, not a filesystem path whose identity can be checked.
+        if reads == Path::new("-") {
+            continue;
+        }
+        let reads_meta = std::fs::metadata(reads)
+            .map_err(|e| anyhow::anyhow!("reads input {}: {e}", reads.display()))?;
+        if same_file(&effective_output, &output_meta, reads, &reads_meta)? {
+            anyhow::bail!(
+                "-o {}: output is the same file as the reads input {}",
+                output.display(),
+                reads.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Run `bwa-mem4 mem` end to end: build options, load the index, write the SAM header, then stream
 /// batches through the align-and-format pipeline (single-end here, paired-end via [`run_pe`]).
 ///
@@ -2267,6 +2375,7 @@ pub fn run(mut args: MemArgs, argv: &[String]) -> anyhow::Result<()> {
     if args.smart_pairing && args.reads2.take().is_some() {
         eprintln!("[W::main_mem] when '-p' is in use, the second query file is ignored.");
     }
+    reject_output_read_alias(&args)?;
 
     // ================= Long-read routing, before any bwa work =================
     //
