@@ -324,3 +324,67 @@ fn a_non_utf8_argument_is_an_error_not_a_panic() {
     let out = mem(&[tiny().as_os_str(), path]);
     assert_refused(&out, "No such file");
 }
+
+#[test]
+fn alt_sidecar_is_read_strictly_unless_j() {
+    let (dir, fq) = scratch("alt_sidecar");
+    let prefix = copy_index(&dir);
+    let alt = PathBuf::from(format!("{}.alt", prefix.display()));
+    let run = |extra: &[&str]| {
+        let mut args: Vec<&std::ffi::OsStr> = extra.iter().map(|a| a.as_ref()).collect();
+        args.extend([prefix.as_os_str(), fq.as_os_str()]);
+        mem(&args)
+    };
+
+    // A present but unreadable `.alt` (here a directory) stops the run; `-j` does not read it.
+    std::fs::create_dir(&alt).unwrap();
+    assert_refused(&run(&[]), "cannot read");
+    assert!(run(&["-j"]).status.success());
+    std::fs::remove_dir(&alt).unwrap();
+
+    // Empty, or naming no contig of this index: refused rather than zero ALT contigs.
+    std::fs::write(&alt, b"").unwrap();
+    assert_refused(&run(&[]), "names none of the index's contigs");
+    std::fs::write(&alt, b"chrUn_other\t0\n").unwrap();
+    assert_refused(&run(&[]), "names none of the index's contigs");
+
+    // Bytes that are not UTF-8 in a field the loader ignores are fine.
+    std::fs::write(&alt, b"@SQ\tSN:x\n20:2000000-2200000\t\xff\xfe\n").unwrap();
+    let out = run(&[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("read 1 ALT contigs"));
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn index_with_prefix_keeps_the_alt_sidecar() {
+    let (dir, _) = scratch("alt_index_p");
+    let fa = dir.join("ref.fa");
+    std::fs::copy(tiny(), &fa).unwrap();
+    std::fs::write(dir.join("ref.fa.alt"), b"20:2000000-2200000\n").unwrap();
+    let prefix = dir.join("out");
+    let out = Command::new(env!("CARGO_BIN_EXE_bwa-mem4"))
+        .args([
+            "index".as_ref(),
+            "-p".as_ref(),
+            prefix.as_os_str(),
+            fa.as_os_str(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read(dir.join("out.alt")).unwrap(),
+        b"20:2000000-2200000\n"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}

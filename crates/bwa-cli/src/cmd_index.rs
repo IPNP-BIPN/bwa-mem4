@@ -89,6 +89,7 @@ pub fn run(args: IndexArgs) -> anyhow::Result<()> {
         anyhow::bail!("--meth-only, --keep-meth-fasta and --force require --meth");
     } else {
         bwa_index::build_index_with_prefix(&args.fasta, &prefix)?;
+        copy_alt(&args.fasta, &prefix)?;
     }
     eprintln!(
         "[bwa-mem4 index] built index for {} in {:.3}s",
@@ -122,8 +123,6 @@ fn build_meth(args: &IndexArgs, prefix: &std::path::Path) -> anyhow::Result<()> 
     if p.is_empty() || p.ends_with('/') || p.ends_with(".meth") {
         anyhow::bail!("invalid methylation output prefix (must not end in .meth)");
     }
-    let alt_src = PathBuf::from(format!("{}.alt", args.fasta.display()));
-    let alt_dst = PathBuf::from(format!("{p}.alt"));
     let in_place = std::path::absolute(&args.fasta)? == std::path::absolute(prefix)?;
     let mut remove = Vec::new();
     for ext in [
@@ -165,11 +164,30 @@ fn build_meth(args: &IndexArgs, prefix: &std::path::Path) -> anyhow::Result<()> 
     if !args.keep_meth_fasta {
         std::fs::remove_file(&meth_fa)?;
     }
-    // Without the copy a relocated index silently loses its ALT contigs.
-    if !in_place && alt_src.exists() {
-        std::fs::copy(&alt_src, &alt_dst)?;
-    }
+    copy_alt(&args.fasta, prefix)?;
     Ok(())
+}
+
+/// Copy `<fasta>.alt` to `<prefix>.alt` when `-p` moved the index away from the FASTA: without it
+/// a relocated index silently loses its ALT contigs. A missing source is fine (no ALT contigs);
+/// any other failure is an error.
+fn copy_alt(fasta: &std::path::Path, prefix: &std::path::Path) -> anyhow::Result<()> {
+    if std::path::absolute(fasta)? == std::path::absolute(prefix)? {
+        return Ok(());
+    }
+    let src = PathBuf::from(format!("{}.alt", fasta.display()));
+    let dst = PathBuf::from(format!("{}.alt", prefix.display()));
+    match std::fs::copy(&src, &dst) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && src.symlink_metadata().is_err() => {
+            Ok(())
+        }
+        Err(e) => Err(anyhow::anyhow!(
+            "cannot copy {} to {}: {e}",
+            src.display(),
+            dst.display()
+        )),
+        Ok(_) => Ok(()),
+    }
 }
 
 /// Expand the `--mmi` values into the presets to build.

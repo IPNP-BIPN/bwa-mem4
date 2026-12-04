@@ -2565,8 +2565,8 @@ pub fn run(mut args: MemArgs, argv: &[String]) -> anyhow::Result<()> {
     // extension and for turning a concatenated-genome offset back into (contig, position).
     // Both are loaded once, live for the whole run, and are shared immutably with every worker.
     // Together they are several GB for a human genome (memory-mapped where possible).
-    let (fm, mut bns) = if opt.meth.is_some() {
-        load_meth_index(&args.index_prefix)?
+    let (fm, bns) = if opt.meth.is_some() {
+        load_meth_index(&args.index_prefix, args.ignore_alt)?
     } else {
         let fm = FmIndex::load(&args.index_prefix).map_err(|e| {
             let seed = format!("{}.meth.bwt.2bit.64", args.index_prefix.display());
@@ -2580,7 +2580,11 @@ pub fn run(mut args: MemArgs, argv: &[String]) -> anyhow::Result<()> {
                 e.into()
             }
         })?;
-        let bns = BntSeq::load(&args.index_prefix)?;
+        let bns = if args.ignore_alt {
+            BntSeq::load_without_alt(&args.index_prefix)?
+        } else {
+            BntSeq::load(&args.index_prefix)?
+        };
         // `FmIndex::load` already ties `.pac` to the `.bwt`; this ties `.ann` to both.
         anyhow::ensure!(
             fm.l_pac() == bns.l_pac,
@@ -2592,11 +2596,6 @@ pub fn run(mut args: MemArgs, argv: &[String]) -> anyhow::Result<()> {
         );
         (fm, bns)
     };
-    // `-j`: clear the ALT flags the loader just read from `<prefix>.alt`, so every contig counts as
-    // primary assembly. Done here, after loading, exactly as `fastmap.cpp:907` does it.
-    if args.ignore_alt {
-        bns.ignore_alt();
-    }
     let opt = match alt_project {
         Some(primary) => load_alt_project(&args, &bns, opt, primary)?,
         None => opt,
@@ -2606,7 +2605,6 @@ pub fn run(mut args: MemArgs, argv: &[String]) -> anyhow::Result<()> {
     if args.verbose.unwrap_or(3) >= 3 && bns.n_alt() > 0 {
         eprintln!("[M::main_mem] read {} ALT contigs", bns.n_alt());
     }
-    let bns = bns;
     // Everything resident from here to the end of the run is the index and nothing else, so this is
     // the line that lets `BWA4_STAGE_ALLOC` report a per-batch peak instead of 10 GB of genome on
     // every row. No-op unless that probe is armed.
@@ -3094,11 +3092,19 @@ fn count_demoted(sam: &[u8]) {
 /// The `--meth` index: `<prefix>.ann/.amb/.pac` of the original genome and the converted seed
 /// index `<prefix>.meth.bwt.2bit.64` (`index --meth`). A prefix given as `<ref>.meth` is taken to
 /// mean `<ref>`, as in the fork.
-fn load_meth_index(prefix: &std::path::Path) -> anyhow::Result<(FmIndex, BntSeq)> {
+/// `-j` (`ignore_alt`) loads it without `<prefix>.alt`.
+fn load_meth_index(
+    prefix: &std::path::Path,
+    ignore_alt: bool,
+) -> anyhow::Result<(FmIndex, BntSeq)> {
     let text = prefix.to_string_lossy();
     let orig = std::path::PathBuf::from(text.strip_suffix(".meth").unwrap_or(&text));
     let seed = std::path::PathBuf::from(format!("{}.meth", orig.display()));
-    let bns = BntSeq::load(&orig)?;
+    let bns = if ignore_alt {
+        BntSeq::load_without_alt(&orig)?
+    } else {
+        BntSeq::load(&orig)?
+    };
     let fm = FmIndex::load_meth(&seed, &orig, bns.l_pac).map_err(|e| {
         anyhow::anyhow!(
             "--meth: cannot load the seed index {}: {e}; build it with `bwa-mem4 index --meth`",
