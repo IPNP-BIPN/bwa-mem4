@@ -251,6 +251,7 @@ const SENTINEL_CODE: u8 = 4;
 /// Padding symbol for BWT rows past the end of the last checkpoint block: the C's `DUMMY_CHAR`
 /// (`FMI_search.h:44`). Like the sentinel it sets no bit anywhere, so padded rows are simply
 /// absent from every base's bitmap.
+#[cfg(not(feature = "capsa"))]
 const DUMMY_CHAR: u8 = 6;
 
 /// One FASTA record as read: `>name comment` plus the concatenated sequence lines (whitespace
@@ -789,9 +790,11 @@ fn write_amb(path: &Path, l_pac: i64, n_seqs: i32, ambs: &[AmbRec]) -> Result<()
 }
 
 /// `i64` words per checkpoint block in `.bwt.2bit.64`: 4 counts, then 4 one-hot masks.
+#[cfg(not(feature = "capsa"))]
 const CP_WORDS: usize = 8;
 
 /// What [`write_fm_index`] serializes, in the space the suffix array occupied.
+#[cfg(not(feature = "capsa"))]
 struct FmParts {
     /// `buf[..nb]`: the BWT, row `i` in byte `i % 8` (little-endian) of `buf[i / 8]`. `buf[nb..]`
     /// is free room, at least [`CP_WORDS`] words per checkpoint block, which the checkpoints reuse.
@@ -804,6 +807,7 @@ struct FmParts {
 }
 
 /// Row `i`'s BWT symbol in [`FmParts::buf`]'s packed words.
+#[cfg(not(feature = "capsa"))]
 fn bwt_at(packed: &[i64], i: usize) -> u8 {
     (packed[i / SA_SAMPLE_STRIDE] >> (8 * (i % SA_SAMPLE_STRIDE))) as u8
 }
@@ -949,93 +953,6 @@ fn pack_rows(
     })
 }
 
-/// Streaming (`--features capsa`) counterpart of [`build_bwt_and_samples`]: the same three outputs,
-/// filled from CaPS-SA's external-memory emit callback so the `8 * N`-byte suffix array is never
-/// resident. Only `bwt` (1 byte per row) and the samples (`N / 8` entries) stay in RAM.
-///
-/// `build_ext_mem` emits the suffix array of `bref` in rank order and WITHOUT a sentinel, i.e. the
-/// `k`-th call carries our `sa[k + 1]`. Our row 0 is the empty suffix (`sa[0] = 2L`), which the
-/// callback never sees, so it is filled before the walk starts.
-#[cfg(feature = "capsa")]
-fn build_bwt_and_samples(bref: Vec<u8>, n: usize, sa_count: usize) -> Result<FmParts> {
-    let bref = &bref[..];
-    let two_l = bref.len();
-    assert!(two_l > 0, "reference must be non-empty");
-    debug_assert_eq!(n, two_l + 1);
-
-    let mut bwt = vec![DUMMY_CHAR; n];
-    let mut sa_ls_word = vec![0u32; sa_count];
-    let mut sa_ms_byte = vec![0u8; sa_count];
-    // Row 0 is the empty suffix: `sa[0] = 2L != 0`, so it is NOT the sentinel row, and its
-    // preceding character is the last base of the 2L reference.
-    bwt[0] = bref[two_l - 1];
-    (sa_ls_word[0], sa_ms_byte[0]) = split_sa_sample(two_l as i64);
-
-    // `-1` means "not seen yet"; the assert below turns a constructor that never emits row 0 into a
-    // build failure rather than a silently wrong index.
-    let mut sentinel_index: i64 = -1;
-    // Next row to fill. Invariant at each callback entry: rows `0..row` of `bwt` are final, and
-    // every sample index `< row / 8` is final.
-    let mut row = 1usize;
-    let opts = caps_sa::ExtMemOpts::default();
-    caps_sa::build_ext_mem(bref, &opts, |pos| {
-        // `sa_value` is a 2L-space POSITION, our `sa[row]`.
-        let sa_value = pos as i64;
-        bwt[row] = if sa_value == 0 {
-            sentinel_index = row as i64;
-            SENTINEL_CODE
-        } else {
-            bref[(sa_value - 1) as usize]
-        };
-        if row.is_multiple_of(SA_SAMPLE_STRIDE) {
-            (
-                sa_ls_word[row / SA_SAMPLE_STRIDE],
-                sa_ms_byte[row / SA_SAMPLE_STRIDE],
-            ) = split_sa_sample(sa_value);
-        }
-        row += 1;
-        Ok(())
-    })?;
-
-    assert_eq!(row, n, "CaPS-SA emitted {} rows, expected {}", row, n);
-    assert!(
-        sentinel_index >= 0,
-        "suffix array must contain the sentinel (0)"
-    );
-    // shortcut: packs into a fresh buffer, so this path keeps its bwt + samples peak; it streams
-    // the suffix array, which is the term that matters.
-    let nb = n.div_ceil(SA_SAMPLE_STRIDE);
-    let mut buf = vec![0i64; nb + CP_WORDS * ((n >> 6) + 1)];
-    buf[..nb].par_iter_mut().enumerate().for_each(|(j, w)| {
-        let mut symbols = [DUMMY_CHAR; SA_SAMPLE_STRIDE];
-        for (k, s) in symbols.iter_mut().enumerate() {
-            if let Some(&b) = bwt.get(j * SA_SAMPLE_STRIDE + k) {
-                *s = b;
-            }
-        }
-        *w = i64::from_le_bytes(symbols);
-    });
-    let mut samples = sa_ms_byte;
-    samples.reserve(4 * nb);
-    for w in sa_ls_word {
-        samples.extend_from_slice(&w.to_le_bytes());
-    }
-    Ok(FmParts {
-        buf,
-        nb,
-        sentinel_index,
-        samples,
-    })
-}
-
-/// A sampled SA value (a 2L-space POSITION) as the format's low u32 and high byte (`int8_t` in the
-/// C; bit 39 is never set at genome scale).
-#[cfg(feature = "capsa")]
-fn split_sa_sample(v: i64) -> (u32, u8) {
-    let v = v as u64;
-    ((v & 0xFFFF_FFFF) as u32, ((v >> 32) & 0xFF) as u8)
-}
-
 /// `.bwt.2bit.64`: `[ref_seq_len:i64 | count[5]:i64 | CP_OCC[] | sa_ms_byte[]:i8 | sa_ls_word[]:u32
 /// | sentinel_index:i64]`, all little-endian. `bref` is the 2L forward++RC binary reference.
 ///
@@ -1168,7 +1085,20 @@ fn write_fm_index(path: &Path, bref: Vec<u8>) -> Result<()> {
         two_l as i64,
     ];
 
-    // ---- Step C: the BWT, the sentinel row, and the sampled SA (streaming-capable) -------------
+    write_fm_body(path, bref, n, sa_count, count)
+}
+
+/// Steps C-F of [`write_fm_index`] for the array backends: the suffix array is built whole, then
+/// reused in place for the BWT, checkpoints and samples before the file is written.
+#[cfg(not(feature = "capsa"))]
+fn write_fm_body(
+    path: &Path,
+    bref: Vec<u8>,
+    n: usize,
+    sa_count: usize,
+    count: [i64; 5],
+) -> Result<()> {
+    // ---- Step C: the BWT, the sentinel row, and the sampled SA -------------------------------
     // These three are the ONLY consumers of the suffix array. `build_bwt_and_samples` produces all of
     // them: the BWT (`bwt[i] = 4 (sentinel) if sa[i]==0 else bref[sa[i]-1]`; the textbook transform,
     // where row `i` ends with the character PRECEDING suffix `sa[i]` and `sa[i]==0` has no predecessor,
@@ -1291,6 +1221,134 @@ fn write_fm_index(path: &Path, bref: Vec<u8>) -> Result<()> {
         out.write_all(&v.to_le_bytes())?;
     }
     // `sa_ms_byte`, then `sa_ls_word`, already laid out as the file wants them.
+    out.write_all(&samples)?;
+    out.write_all(&sentinel_index.to_le_bytes())?;
+    out.flush()?;
+    Ok(())
+}
+
+/// Steps C-F of [`write_fm_index`] for the streaming `capsa` backend. CaPS-SA's external-memory
+/// sort emits the suffix array in rank order, and each row goes straight into the file: a 64-row
+/// checkpoint record is written as soon as its block closes, so neither the suffix array, the BWT
+/// nor the checkpoint array is ever resident. Only `bref` and the `5 * sa_count`-byte samples
+/// (which the format places after every checkpoint) stay in RAM.
+///
+/// The file is written as `<path>.tmp` and renamed over `path` only after the final flush, so a
+/// build that fails mid-sort never leaves a truncated `.bwt.2bit.64` that `mem` would load.
+#[cfg(feature = "capsa")]
+fn write_fm_body(
+    path: &Path,
+    bref: Vec<u8>,
+    n: usize,
+    sa_count: usize,
+    count: [i64; 5],
+) -> Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    match stream_fm_file(&tmp, &bref, n, sa_count, count) {
+        Ok(()) => Ok(std::fs::rename(&tmp, path)?),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+/// The body of the `capsa` [`write_fm_body`]: same bytes, in the same order, as the array path.
+#[cfg(feature = "capsa")]
+fn stream_fm_file(
+    tmp: &Path,
+    bref: &[u8],
+    n: usize,
+    sa_count: usize,
+    count: [i64; 5],
+) -> Result<()> {
+    let two_l = bref.len();
+    assert!(two_l > 0, "reference must be non-empty");
+    debug_assert_eq!(n, two_l + 1);
+
+    let mut out = BufWriter::with_capacity(1 << 20, File::create(tmp)?);
+    out.write_all(&(n as i64).to_le_bytes())?;
+    for c in count {
+        out.write_all(&c.to_le_bytes())?;
+    }
+    // `sa_ms_byte` then `sa_ls_word`, laid out as the file wants them.
+    let mut samples = vec![0u8; 5 * sa_count];
+    let (sa_ms_byte, sa_ls_word) = samples.split_at_mut(sa_count);
+    // `-1` until row with `sa == 0` is seen; asserted below.
+    let mut sentinel_index: i64 = -1;
+    // Next row. Invariant at each `push`: every checkpoint for a block below `row / 64` is written;
+    // `running[c]` counts `c` in rows `0 .. row / 64 * 64`, `block[c]` and `one_hot[c]` cover the
+    // open block's rows, the latest in bit 0 (shifted in MSB-first, as the array path does).
+    let mut row = 0usize;
+    let mut running = [0i64; 4];
+    let mut block = [0i64; 4];
+    let mut one_hot = [0u64; 4];
+    let write_cp = |out: &mut BufWriter<File>, running: &[i64; 4], one_hot: &[u64; 4]| {
+        for v in running {
+            out.write_all(&v.to_le_bytes())?;
+        }
+        for m in one_hot {
+            out.write_all(&m.to_le_bytes())?;
+        }
+        std::io::Result::Ok(())
+    };
+    // `sa_value` is `sa[row]`, a 2L-space POSITION.
+    let mut push = |sa_value: u64| -> std::io::Result<()> {
+        let symbol = if sa_value == 0 {
+            sentinel_index = row as i64;
+            SENTINEL_CODE
+        } else {
+            bref[sa_value as usize - 1]
+        };
+        if row.is_multiple_of(SA_SAMPLE_STRIDE) {
+            let k = row / SA_SAMPLE_STRIDE;
+            sa_ls_word[4 * k..4 * k + 4].copy_from_slice(&(sa_value as u32).to_le_bytes());
+            sa_ms_byte[k] = (sa_value >> 32) as u8;
+        }
+        for w in one_hot.iter_mut() {
+            *w <<= 1;
+        }
+        if symbol < 4 {
+            one_hot[symbol as usize] |= 1;
+            block[symbol as usize] += 1;
+        }
+        row += 1;
+        if row.is_multiple_of(CP_BLOCK_SIZE) {
+            write_cp(&mut out, &running, &one_hot)?;
+            for c in 0..4 {
+                running[c] += block[c];
+            }
+            block = [0; 4];
+            one_hot = [0; 4];
+        }
+        Ok(())
+    };
+    // Row 0 is the empty suffix, `sa[0] = 2L`, which `build_ext_mem` (no sentinel) never emits:
+    // its `k`-th call carries `sa[k + 1]`.
+    push(two_l as u64)?;
+    caps_sa::build_ext_mem(bref, &caps_sa::ExtMemOpts::default(), &mut push)?;
+    assert_eq!(
+        row,
+        n,
+        "CaPS-SA emitted {} rows, expected {}",
+        row - 1,
+        n - 1
+    );
+    assert!(
+        sentinel_index >= 0,
+        "suffix array must contain the sentinel (0)"
+    );
+    // The last record, `(N >> 6) + 1` in all: the partial block (or the empty guard block when
+    // 64 divides N), its rows left-aligned at bit 63 and the padding rows past N set no bit.
+    let tail = n % CP_BLOCK_SIZE;
+    if tail > 0 {
+        for w in one_hot.iter_mut() {
+            *w <<= CP_BLOCK_SIZE - tail;
+        }
+    }
+    write_cp(&mut out, &running, &one_hot)?;
     out.write_all(&samples)?;
     out.write_all(&sentinel_index.to_le_bytes())?;
     out.flush()?;
