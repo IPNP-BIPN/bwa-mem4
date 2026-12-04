@@ -45,7 +45,7 @@ libsais = { version = "0.2", optional = true, default-features = false }
 # SACA (COMBINE-lab port); exposes both an in-memory build and an EXTERNAL-MEMORY (bounded-RAM) build.
 # A suffix array is UNIQUE, so the produced index is byte-identical either way; only build speed / peak
 # build RAM changes, never `mem` output. Enabled with `--features capsa`. Experimental (spike).
-caps-sa = { version = "0.7", optional = true }
+caps-sa = { version = "0.7", git = "https://github.com/Br3ach/caps-sa", rev = "e03b8df8bc9eb498393a6bc16f96b802568a7982", optional = true }
 
 [features]
 # `BWA4_TRAFFIC` cache-line counters in `backward_ext`, `get_sa` and `get_sa_batch`. OFF by default,
