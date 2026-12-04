@@ -20,6 +20,7 @@ name = "bwa_index"
 bwa-core = { workspace = true }
 rayon = { workspace = true }
 memmap2 = { workspace = true }
+tempfile = "3.10"
 # Optional faster suffix-array construction (index BUILD only). Off by default: the default build
 # uses the in-tree pure-Rust SA-IS and stays byte-identical with zero extra dependencies. With
 # `--features libsais` the SA is built by libsais-rs instead (a pure-Rust translation of Ilya
@@ -46,6 +47,9 @@ libsais = { version = "0.2", optional = true, default-features = false }
 # A suffix array is UNIQUE, so the produced index is byte-identical either way; only build speed / peak
 # build RAM changes, never `mem` output. Enabled with `--features capsa`. Experimental (spike).
 caps-sa = { version = "0.6", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [features]
 # `BWA4_TRAFFIC` cache-line counters in `backward_ext`, `get_sa` and `get_sa_batch`. OFF by default,

@@ -2573,8 +2573,8 @@ pub fn run(mut args: MemArgs, argv: &[String]) -> anyhow::Result<()> {
             if std::path::Path::new(&seed).exists() {
                 anyhow::anyhow!(
                     "{e}\nThis may be a --meth-only index: use mem --meth for methylation \
-                     alignment, or rebuild with index --meth --force (without --meth-only) for \
-                     ordinary alignment."
+                     alignment, or build a complete index under a fresh prefix with index --meth \
+                     -p <new-prefix> (without --meth-only) for ordinary alignment."
                 )
             } else {
                 e.into()
@@ -3107,14 +3107,16 @@ fn load_meth_index(
     };
     let fm = FmIndex::load_meth(&seed, &orig, bns.l_pac).map_err(|e| {
         anyhow::anyhow!(
-            "--meth: cannot load the seed index {}: {e}; build it with `bwa-mem4 index --meth`",
+            "--meth: cannot load the seed index {}: {e}; build a complete replacement with \
+             `bwa-mem4 index --meth -p <new-prefix> <reference.fa>`",
             seed.display()
         )
     })?;
     // The seed index is the genome converted both ways, so exactly twice as long.
     if fm.ref_seq_len != 4 * bns.l_pac + 1 {
         anyhow::bail!(
-            "--meth: {} is not the seed index of {} (rebuild with `bwa-mem4 index --meth`)",
+            "--meth: {} is not the seed index of {} (build a complete replacement with \
+             `bwa-mem4 index --meth -p <new-prefix> <reference.fa>`)",
             seed.display(),
             orig.display()
         );

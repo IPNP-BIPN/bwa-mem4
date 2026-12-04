@@ -7,8 +7,10 @@ cd "$(dirname "$0")/.."
 
 : "${REF:?set REF to a faidx-able FASTA (plain or bgzipped)}"
 REGION="${REGION:-20:2000000-2200000}"
-W=work/index_diff
-mkdir -p "$W/oracle" "$W/ours"
+W="${W:-work/index_diff/$(date +%Y%m%d-%H%M%S)-$$}"
+mkdir -p "$(dirname "$W")"
+mkdir "$W"
+mkdir "$W/oracle" "$W/ours"
 
 samtools faidx "$REF" "$REGION" > "$W/oracle/ref.fa"
 cp "$W/oracle/ref.fa" "$W/ours/ref.fa"

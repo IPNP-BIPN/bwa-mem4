@@ -33,6 +33,10 @@ rayon = { workspace = true }
 bgzf = { workspace = true }
 rust-htslib = { workspace = true, optional = true }
 rammap-core = "1.1.2"
+tempfile = "3.10"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [features]
 # Per-stage timing counters in bwa-mem4-mem. Off by default: the wrapper is a barrier the inliner
