@@ -2,8 +2,9 @@
 //! Each of these used to panic, abort, or quietly write the wrong thing, so what matters is the exit
 //! code and that the message names the cause.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 /// `testdata/tiny/tiny.fa`, which is also the prefix of the committed index.
 fn tiny() -> PathBuf {
@@ -30,12 +31,46 @@ fn mem(args: &[&std::ffi::OsStr]) -> Output {
         .unwrap()
 }
 
+fn mem_with_stdin(args: &[&std::ffi::OsStr], input: &[u8]) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_bwa-mem4"))
+        .arg("mem")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    child.wait_with_output().unwrap()
+}
+
 /// Exited with an error that mentions `needle`, rather than a panic or a signal.
 fn assert_refused(out: &Output, needle: &str) {
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{err}");
     assert!(err.contains(needle), "wanted {needle:?} in:\n{err}");
     assert!(!err.contains("panicked"), "{err}");
+}
+
+/// Run `mem` with two paths that already refer to the same file and prove refusal is non-destructive.
+fn assert_output_alias_refused(
+    output: &Path,
+    reads: &Path,
+    prefix: &Path,
+    extra: &[&std::ffi::OsStr],
+) {
+    let before = std::fs::read(reads).unwrap();
+    let mut args = Vec::with_capacity(extra.len() + 4);
+    args.extend_from_slice(extra);
+    args.extend_from_slice(&[
+        "-o".as_ref(),
+        output.as_os_str(),
+        prefix.as_os_str(),
+        reads.as_os_str(),
+    ]);
+    let out = mem(&args);
+    assert_refused(&out, "same file as the reads input");
+    assert_eq!(std::fs::read(reads).unwrap(), before, "reads were changed");
 }
 
 /// A copy of the tiny index under `dir/t`, for a test to damage.
@@ -130,6 +165,125 @@ fn long_read_mode_refuses_output_it_cannot_write() {
         assert_refused(&out, "SAM text only");
         assert!(!path.exists(), "{name}");
     }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn output_aliases_are_refused_before_the_reads_change() {
+    let (dir, template) = scratch("output_alias");
+    let reads = std::fs::read(&template).unwrap();
+    let prefix = tiny();
+    #[cfg(feature = "hts-output")]
+    let cram_reference = {
+        let path = dir.join("reference.fa");
+        std::fs::copy(&prefix, &path).unwrap();
+        path
+    };
+
+    for name in ["same.sam", "same.sam.gz"] {
+        let path = dir.join(name);
+        std::fs::write(&path, &reads).unwrap();
+        assert_output_alias_refused(&path, &path, &prefix, &[]);
+    }
+
+    #[cfg(feature = "hts-output")]
+    {
+        let bam = dir.join("same.bam");
+        std::fs::write(&bam, &reads).unwrap();
+        assert_output_alias_refused(&bam, &bam, &prefix, &[]);
+
+        let cram = dir.join("same.cram");
+        std::fs::write(&cram, &reads).unwrap();
+        let cram_args = ["--reference".as_ref(), cram_reference.as_os_str()];
+        assert_output_alias_refused(&cram, &cram, &prefix, &cram_args);
+    }
+
+    #[cfg(all(feature = "hts-output", unix))]
+    {
+        let delimited_reads = dir.join("delimited.cram");
+        std::fs::write(&delimited_reads, &reads).unwrap();
+        let delimited_output =
+            PathBuf::from(format!("{}##idx##ignored.cram", delimited_reads.display()));
+        let cram_args = ["--reference".as_ref(), cram_reference.as_os_str()];
+        assert_output_alias_refused(&delimited_output, &delimited_reads, &prefix, &cram_args);
+
+        let uri_reads = dir.join("uri.bam");
+        std::fs::write(&uri_reads, &reads).unwrap();
+        for uri_output in [
+            PathBuf::from(format!("file://{}", uri_reads.display())),
+            PathBuf::from(format!("file://localhost{}", uri_reads.display())),
+        ] {
+            assert_output_alias_refused(&uri_output, &uri_reads, &prefix, &[]);
+        }
+    }
+
+    let long = dir.join("long.sam");
+    std::fs::write(&long, &reads).unwrap();
+    let long_args = ["-x".as_ref(), "ont2d".as_ref()];
+    assert_output_alias_refused(&long, &long, &prefix, &long_args);
+
+    let r1 = dir.join("r1.fq");
+    let r2 = dir.join("r2.sam");
+    std::fs::write(&r1, &reads).unwrap();
+    std::fs::write(&r2, &reads).unwrap();
+    let out = mem(&[
+        "-o".as_ref(),
+        r2.as_os_str(),
+        prefix.as_os_str(),
+        r1.as_os_str(),
+        r2.as_os_str(),
+    ]);
+    assert_refused(&out, "same file as the reads input");
+    assert_eq!(std::fs::read(&r1).unwrap(), reads);
+    assert_eq!(std::fs::read(&r2).unwrap(), reads);
+
+    let input = dir.join("linked.fq");
+    let hard = dir.join("hard.sam");
+    std::fs::write(&input, &reads).unwrap();
+    std::fs::hard_link(&input, &hard).unwrap();
+    assert_output_alias_refused(&hard, &input, &prefix, &[]);
+
+    #[cfg(unix)]
+    {
+        let link = dir.join("link.sam");
+        std::os::unix::fs::symlink(&input, &link).unwrap();
+        assert_output_alias_refused(&link, &input, &prefix, &[]);
+    }
+
+    let distinct = dir.join("distinct.sam");
+    std::fs::write(&distinct, b"old output\n").unwrap();
+    let out = mem(&[
+        "-o".as_ref(),
+        distinct.as_os_str(),
+        prefix.as_os_str(),
+        input.as_os_str(),
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(std::fs::read(&input).unwrap(), reads);
+    assert_ne!(std::fs::read(&distinct).unwrap(), b"old output\n");
+
+    let stdin_output = dir.join("stdin.sam");
+    std::fs::write(&stdin_output, b"old output\n").unwrap();
+    let out = mem_with_stdin(
+        &[
+            "-o".as_ref(),
+            stdin_output.as_os_str(),
+            prefix.as_os_str(),
+            "-".as_ref(),
+        ],
+        &reads,
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_ne!(std::fs::read(&stdin_output).unwrap(), b"old output\n");
+
     std::fs::remove_dir_all(&dir).ok();
 }
 
