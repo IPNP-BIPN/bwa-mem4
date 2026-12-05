@@ -843,7 +843,7 @@ fn rd_i64(bytes: &[u8], cursor: &mut usize) -> i64 {
 ///
 /// # Errors
 /// The first chunk read that fails or hits end-of-file early. A short file is an error here, not a
-/// partially filled buffer: the caller is about to `set_len` on these bytes.
+/// partially filled buffer.
 #[cfg(unix)]
 fn read_at_parallel(file: &std::fs::File, offset: u64, dst: &mut [u8]) -> Result<()> {
     use std::os::unix::fs::FileExt;
@@ -1132,27 +1132,23 @@ impl FmIndex {
                 },
             )?;
 
-        // Low 32 bits of each sampled SA entry; `ls_bytes` is its BYTE length (4 per element).
-        //
-        // Rust, for the read that follows. In plain terms: reserve the exact memory, aim the file
-        // read straight at it, then declare it filled. `with_capacity(n)` reserves room without
-        // creating any element, `from_raw_parts_mut` views that room as bytes, and `set_len(n)`
-        // afterwards is the promise that all `n` now hold real data. Reading into a `Vec<u8>` and
-        // converting would be safe, and would hold both copies at once.
-        let mut sa_ls_word = Vec::<u32>::with_capacity(sa_size);
-        // SAFETY: the slice covers exactly the capacity just reserved, `u32` has no invalid bit
-        // patterns, and `read_at_parallel` fills all of it or returns an error before `set_len`.
-        unsafe {
-            let dst = std::slice::from_raw_parts_mut(sa_ls_word.as_mut_ptr() as *mut u8, ls_bytes);
-            // 3.1 GB on GRCh38: the other half of every `get_sa` lookup.
-            crate::hugepage::advise_hugepage(sa_ls_word.as_ptr() as *const u8, ls_bytes);
-            read_at_parallel(
-                &bwt_file,
-                HEADER_BYTES + cp_bytes as u64 + sa_size as u64,
-                dst,
-            )?;
-            sa_ls_word.set_len(sa_size);
-        }
+        // Low 32 bits of each sampled SA entry, 3.1 GB on GRCh38: the other half of every `get_sa`
+        // lookup. Zeroed like `sa_hi` above: an allocation this size comes from fresh OS pages,
+        // which are zero already, so this costs no pass over the buffer (measured: same load time
+        // on GRCh38), and the read below then writes into initialized `u32`s.
+        let mut sa_ls_word = vec![0u32; sa_size];
+        // SAFETY: the hint covers the live allocation and does not access it.
+        unsafe { crate::hugepage::advise_hugepage(sa_ls_word.as_ptr().cast(), ls_bytes) };
+        // SAFETY: the `ls_bytes = 4 * sa_size` bytes of an initialized `[u32]`; any byte pattern
+        // is a valid `u32`.
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(sa_ls_word.as_mut_ptr().cast::<u8>(), ls_bytes)
+        };
+        read_at_parallel(
+            &bwt_file,
+            HEADER_BYTES + cp_bytes as u64 + sa_size as u64,
+            dst,
+        )?;
 
         // ---- The reference, memory-mapped from the 2-bit `.pac` -------------------------------
         // `.pac` (forward only, 2 bits/base, ~L/4 bytes) rather than `.0123` (forward++RC, one
@@ -2946,6 +2942,18 @@ mod tests {
                 assert_eq!((full.k, full.s), (konly.k, konly.s), "k {k} s {s} a {a}");
             }
         }
+    }
+
+    #[test]
+    fn sa_word_read_rejects_a_short_chunk() {
+        let file = std::fs::File::open(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../testdata/tiny/tiny.fa.bwt.2bit.64"
+        ))
+        .unwrap();
+        let offset = file.metadata().unwrap().len() - 3;
+        let mut dst = [0u8; 8];
+        assert!(read_at_parallel(&file, offset, &mut dst).is_err());
     }
 
     #[test]

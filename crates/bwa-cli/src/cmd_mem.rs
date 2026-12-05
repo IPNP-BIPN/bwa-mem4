@@ -1663,6 +1663,44 @@ fn extension_is(path: &Path, want: &str) -> bool {
 }
 
 impl Output {
+    /// Validate binary output options without touching the destination.
+    fn validate_options(path: Option<&Path>, reference: Option<&Path>) -> anyhow::Result<()> {
+        let Some(path) = path else {
+            return Ok(());
+        };
+        let cram = extension_is(path, "cram");
+        if !cram && !extension_is(path, "bam") {
+            return Ok(());
+        }
+        if !cfg!(feature = "hts-output") {
+            anyhow::bail!(
+                "-o {}: this build has no BAM/CRAM writer. Rebuild with \
+                 `--features hts-output`, or write SAM (`-o out.sam`) or BGZF \
+                 (`-o out.sam.gz`), which every samtools reads.",
+                path.display()
+            );
+        }
+        if path
+            .as_os_str()
+            .as_encoded_bytes()
+            .get(..8)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case(b"preload:"))
+        {
+            anyhow::bail!(
+                "-o {}: preload: is a read-only HTSlib input scheme",
+                path.display()
+            );
+        }
+        if cram && reference.is_none() {
+            anyhow::bail!(
+                "-o {}: CRAM output needs the reference FASTA, pass --reference <FASTA> \
+                 (the same one you indexed; its .fai must exist)",
+                path.display()
+            );
+        }
+        Ok(())
+    }
+
     /// Open the output sink. `None` writes uncompressed SAM to stdout; a path with a `.gz`/`.bgz`
     /// suffix writes BGZF compressed in parallel on `threads` workers; `.bam`/`.cram` write binary
     /// BAM/CRAM through htslib; any other path writes an uncompressed file.
@@ -1682,12 +1720,8 @@ impl Output {
     /// `--reference`, or if the compile-time compression level is somehow out of the `bgzf` crate's
     /// accepted range. Note the binary variants do not touch the filesystem here: htslib opens the
     /// file only once the header text has streamed through (see [`HtsTranscoder`]).
-    fn open(
-        path: Option<&Path>,
-        threads: usize,
-        // Only CRAM reads it, so without `hts-output` there is nothing to read it.
-        #[cfg_attr(not(feature = "hts-output"), allow(unused_variables))] reference: Option<&Path>,
-    ) -> anyhow::Result<Self> {
+    fn open(path: Option<&Path>, threads: usize, reference: Option<&Path>) -> anyhow::Result<Self> {
+        Self::validate_options(path, reference)?;
         match path {
             None => Ok(Output::Plain(Box::new(BufWriter::with_capacity(
                 PLAIN_SINK_BUFFER_BYTES,
@@ -1696,29 +1730,9 @@ impl Output {
             Some(path) => {
                 // Binary formats first, by the same case-insensitive suffix rule as `.gz` below, and
                 // before the `File::create` further down: htslib must be the one to open the file.
+                #[cfg(feature = "hts-output")]
                 if extension_is(path, "bam") || extension_is(path, "cram") {
-                    // Refused rather than quietly written as SAM text under a binary name, which
-                    // would hand back a file every downstream tool rejects.
-                    #[cfg(not(feature = "hts-output"))]
-                    anyhow::bail!(
-                        "-o {}: this build has no BAM/CRAM writer. Rebuild with \
-                         `--features hts-output`, or write SAM (`-o out.sam`) or BGZF \
-                         (`-o out.sam.gz`), which every samtools reads.",
-                        path.display()
-                    );
-                    #[cfg(feature = "hts-output")]
                     let want_cram = extension_is(path, "cram");
-                    // Refused up front rather than at the first record: CRAM stores SEQ as a diff
-                    // against the reference, so without one there is nothing to write.
-                    #[cfg(feature = "hts-output")]
-                    if want_cram && reference.is_none() {
-                        anyhow::bail!(
-                            "-o {}: CRAM output needs the reference FASTA, pass --reference <FASTA> \
-                             (the same one you indexed; its .fai must exist)",
-                            path.display()
-                        );
-                    }
-                    #[cfg(feature = "hts-output")]
                     let transcoder = Box::new(HtsTranscoder {
                         path: path.to_path_buf(),
                         // htslib's write modes: `w` plus `b` for BAM or `c` for CRAM.
@@ -1731,7 +1745,6 @@ impl Output {
                         pending: Vec::new(),
                         writer: None,
                     });
-                    #[cfg(feature = "hts-output")]
                     return Ok(if want_cram {
                         Output::Cram(transcoder)
                     } else {
@@ -1830,9 +1843,9 @@ fn queue_depths() -> (usize, usize) {
     (BATCH_READAHEAD, SAM_WRITEBEHIND)
 }
 
-/// The single-end reader's body, as a closure the caller hands to [`spawn_reader`] before loading
-/// the index. The paired twin is [`pe_read_batches`]; both exist for the same reason, which is that
-/// the first batch's read, inflate and parse should not queue behind a 10 GB index load.
+/// The single-end reader's body, as a closure the caller hands to [`spawn_reader`].
+/// The CLI starts regular-file readers before loading the index. Embedded callers defer them.
+/// The paired twin is [`pe_read_batches`].
 ///
 /// # Parameters
 /// * `reads_path`: the FASTQ, gzipped or not. Owned, so the closure borrows nothing.
@@ -1902,33 +1915,32 @@ fn se_read_batches(
 ///
 /// # Returns
 ///
-/// `Ok(())` only once BOTH helper threads have joined cleanly and the sink has been finalized. A
-/// reader or writer error is reported at `join`, so it is never lost even though the send sites
-/// merely `break`.
+/// `Ok(())` once the writer has joined cleanly and the sink has been finalized. The caller joins
+/// the reader after successful pipeline completion. A pipeline error can bypass that reader join.
 ///
 /// # Invariant
 ///
 /// Exactly one reader and one writer, and the main thread consumes batches sequentially, so record
-/// order in the output file equals record order in the input. Errors on either thread surface at
-/// `join`, which is why the send failures below only `break` rather than reporting.
-/// Start the reader thread NOW, before the caller loads the index.
+/// order in the output file equals record order in the input. Writer errors surface at its join.
+/// The caller checks reader errors on successful pipeline completion.
+/// The CLI starts regular-file readers before loading the index.
 ///
 /// The reader opens the FASTQ, inflates it if it is gzipped, and parses records; on a whole-genome
 /// run at the default `-K` the first batch is 160M bases and that work is on the order of a second.
-/// The index load is another 1.8 s. Done in sequence, as they were, the run pays for both before the
-/// first alignment starts; started here, they overlap and the run pays for the longer of the two.
+/// The index load is another 1.8 s. For CLI regular files, starting the reader before the load
+/// overlaps those stages and the run pays for the longer of the two.
 ///
 /// The reader owns everything it touches (an owned path, the batch size) so it needs no borrow from
 /// the caller and can outlive this call. The channel is bounded at the same readahead depth the
-/// pipeline uses, so the reader still cannot run ahead and accumulate batches while the index is
-/// loading: it fills the queue and blocks, which is exactly the intended behaviour.
+/// pipeline uses. During CLI overlap with index loading, it fills the queue and blocks instead of
+/// accumulating batches.
 ///
 /// Output is unaffected. The reader produces the same batches in the same order with the same base
 /// ids; only the moment it starts changes.
 ///
 /// # Returns
-/// The receiving half to hand to [`run_pipeline`], and the join handle, which must be joined after
-/// the pipeline so a reader error is not silently dropped.
+/// The receiving half to hand to [`run_pipeline`], and the join handle. The caller joins it after
+/// successful pipeline completion so a reader error is not silently dropped.
 fn spawn_reader<B: Send + 'static>(
     read_batches: impl FnOnce(std::sync::mpsc::SyncSender<(B, u64)>) -> anyhow::Result<()>
         + Send
@@ -1978,8 +1990,8 @@ fn run_pipeline<B: Send>(
     // Whether to keep two batches in flight; see `batch_overlap_enabled`, which the callers consult
     // because they are the ones holding the reference length.
     overlap: bool,
-    // Already produced by a reader the CALLER started, so that reading and inflating the first
-    // batch overlaps the index load instead of queueing behind it. See `spawn_reader`.
+    // Already produced by a reader the caller started. CLI regular-file reads can overlap the
+    // index load. Embedded callers start readers after eager output setup. See `spawn_reader`.
     batch_rx: std::sync::mpsc::Receiver<(B, u64)>,
     // `Sync` because two batches are processed at once, on different threads.
     process: impl Fn(B, u64) -> Vec<Vec<u8>> + Sync,
@@ -2010,10 +2022,10 @@ fn run_pipeline<B: Send>(
         // second heap allocation.
         let (sam_tx, sam_rx) = std::sync::mpsc::sync_channel::<Vec<Vec<u8>>>(writebehind);
 
-        // ---- Reader and writer threads. `out` is MOVED into the writer, so it is only ever
-        //      touched from one thread ----
-        // Join handles. Each yields the thread's `anyhow::Result`, which is the only place a reader
-        // or writer error is observed, hence the joins at the end of the scope.
+        // ---- Writer thread. The caller owns the reader ----
+        // `out` is MOVED into the writer, so only that thread touches it.
+        // The writer's join handle reports its result here. The caller owns the reader's handle
+        // and checks it after successful pipeline completion.
         //
         // Rust: `move` makes each closure take OWNERSHIP of what it mentions. The reader owns its
         // sending half of the batch channel; the writer owns the output sink. Ownership is what
@@ -2112,7 +2124,7 @@ fn run_pipeline<B: Send>(
             // number that says whether input (decompress + parse) is the bottleneck.
             let t_wait = std::time::Instant::now();
             let Ok((batch, base_id)) = batch_rx.recv() else {
-                break; // reader finished or died; its error surfaces on join below
+                break; // reader finished or died. Caller checks its error after success
             };
             stage_time::add(Stage::WaitRead, t_wait.elapsed());
             n_batches += 1;
@@ -2302,11 +2314,209 @@ fn same_file(
         let _ = (left_path, right_path);
         Ok(left.dev() == right.dev() && left.ino() == right.ino())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let _ = (left, right);
+        windows_same_file(left_path, right_path)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (left, right);
         Ok(left_path.canonicalize()? == right_path.canonicalize()?)
     }
+}
+
+#[cfg(windows)]
+fn windows_same_file(left_path: &Path, right_path: &Path) -> io::Result<bool> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_ID_INFO,
+    };
+
+    let open = |path: &Path| {
+        std::fs::OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+    };
+    // Keep both handles open. Some filesystems only keep IDs stable while a handle is live.
+    let left = open(left_path)?;
+    let right = open(right_path)?;
+    let wide_id = |file: &std::fs::File| {
+        let mut info = FILE_ID_INFO::default();
+        // SAFETY: the handle is live and the buffer has the size and layout of FileIdInfo.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileIdInfo,
+                (&mut info as *mut FILE_ID_INFO).cast(),
+                std::mem::size_of::<FILE_ID_INFO>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((info.VolumeSerialNumber, info.FileId.Identifier))
+    };
+    let legacy_id = |file: &std::fs::File| {
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the handle is live and the call fills a correctly sized buffer.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if info.nFileIndexHigh == 0 && info.nFileIndexLow == 0 {
+            // FAT uses ID zero for the volume root. Resolve directories by name in that case.
+            if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+                return Ok(None);
+            }
+            return Err(io::Error::other("Windows did not provide a usable file ID"));
+        }
+        Ok(Some((
+            info.dwVolumeSerialNumber,
+            info.nFileIndexHigh,
+            info.nFileIndexLow,
+        )))
+    };
+    compare_windows_file_ids(wide_id(&left), wide_id(&right), || {
+        match (legacy_id(&left)?, legacy_id(&right)?) {
+            (Some(left), Some(right)) => Ok(left == right),
+            _ => Ok(left_path.canonicalize()? == right_path.canonicalize()?),
+        }
+    })
+}
+
+#[cfg(windows)]
+fn compare_windows_file_ids(
+    left: io::Result<(u64, [u8; 16])>,
+    right: io::Result<(u64, [u8; 16])>,
+    legacy_equal: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<bool> {
+    match (left, right) {
+        (Ok(left), Ok(right)) => Ok(left == right),
+        (Err(err), _) if !windows_unsupported_info(&err) => Err(err),
+        (_, Err(err)) if !windows_unsupported_info(&err) => Err(err),
+        // Compare both paths using the same API. A 128-bit ID need not match a legacy ID.
+        _ => legacy_equal(),
+    }
+}
+
+#[cfg(windows)]
+fn windows_unsupported_info(err: &io::Error) -> bool {
+    use windows_sys::Win32::Foundation::{
+        ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
+    };
+    matches!(
+        err.raw_os_error().map(|code| code as u32),
+        Some(ERROR_INVALID_FUNCTION | ERROR_INVALID_PARAMETER | ERROR_NOT_SUPPORTED)
+    )
+}
+
+fn meth_index_prefixes(prefix: &Path) -> (PathBuf, PathBuf) {
+    let text = prefix.to_string_lossy();
+    let orig = std::path::PathBuf::from(text.strip_suffix(".meth").unwrap_or(&text));
+    let seed = std::path::PathBuf::from(format!("{}.meth", orig.display()));
+    (orig, seed)
+}
+
+mod alt_output;
+
+fn index_sibling(prefix: &Path, ext: &str) -> PathBuf {
+    let mut path = prefix.as_os_str().to_owned();
+    path.push(".");
+    path.push(ext);
+    PathBuf::from(path)
+}
+
+/// Check input aliases before opening a destination that could overwrite them.
+/// In particular, truncating a PAC would invalidate the live memory mapping.
+fn reject_index_output_alias(args: &MemArgs) -> anyhow::Result<()> {
+    let Some(output) = args.output.as_deref() else {
+        return Ok(());
+    };
+    let effective_output = local_output_path(output);
+    let mut metadata_prefix = args.index_prefix.clone();
+    let mut fm_prefix = args.index_prefix.clone();
+    if args.meth.is_some() {
+        (metadata_prefix, fm_prefix) = meth_index_prefixes(&args.index_prefix);
+    }
+
+    let alt = (!args.ignore_alt).then(|| index_sibling(&metadata_prefix, "alt"));
+    let output_meta = match std::fs::metadata(&effective_output) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            // Creating the optional sidecar as SAM changes how a later alignment loads the index.
+            if let Some(alt) = &alt {
+                if !alt.try_exists()?
+                    && anyhow::Context::with_context(
+                        alt_output::same_missing_entry(&effective_output, alt),
+                        || {
+                            format!(
+                                "-o {}: cannot compare path with the ALT sidecar {}",
+                                output.display(),
+                                alt.display()
+                            )
+                        },
+                    )?
+                {
+                    anyhow::bail!(
+                        "-o {}: output is the reserved ALT sidecar {}",
+                        output.display(),
+                        alt.display()
+                    );
+                }
+            }
+            return Ok(());
+        }
+        Err(e) => anyhow::bail!(
+            "-o {}: cannot inspect the existing output: {e}",
+            output.display()
+        ),
+    };
+
+    let inputs = [
+        Some(index_sibling(&metadata_prefix, "ann")),
+        Some(index_sibling(&metadata_prefix, "amb")),
+        Some(index_sibling(&fm_prefix, "bwt.2bit.64")),
+        Some(index_sibling(&fm_prefix, "pac")),
+        args.meth
+            .is_some()
+            .then(|| index_sibling(&metadata_prefix, "pac")),
+        alt,
+        args.alt_project
+            .as_ref()
+            .map(|_| alt_projection_path(&args.index_prefix)),
+        args.alt_project_exclude_bed.clone(),
+    ];
+
+    for input in inputs.into_iter().flatten() {
+        let input_meta = match std::fs::metadata(&input) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => anyhow::bail!("cannot inspect index input {}: {e}", input.display()),
+        };
+        if same_file(&effective_output, &output_meta, &input, &input_meta)? {
+            anyhow::bail!(
+                "-o {}: output is the same file as index input {}",
+                output.display(),
+                input.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn local_output_path(output: &Path) -> PathBuf {
+    if extension_is(output, "bam") || extension_is(output, "cram") {
+        hts_local_path(output)
+    } else {
+        output.to_path_buf()
+    }
+}
+
+fn alt_projection_path(prefix: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.alt", prefix.display()))
 }
 
 /// Refuse an existing `-o` that is one of the read inputs before any output path can truncate it.
@@ -2316,11 +2526,7 @@ fn reject_output_read_alias(args: &MemArgs) -> anyhow::Result<()> {
     let Some(output) = args.output.as_deref() else {
         return Ok(());
     };
-    let effective_output = if extension_is(output, "bam") || extension_is(output, "cram") {
-        hts_local_path(output)
-    } else {
-        output.to_path_buf()
-    };
+    let effective_output = local_output_path(output);
     let output_meta = match std::fs::metadata(&effective_output) {
         Ok(meta) => meta,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -2367,7 +2573,22 @@ fn reject_output_read_alias(args: &MemArgs) -> anyhow::Result<()> {
 /// `Ok(())` after the last SAM record has been written and the sink finalized. Errors: an
 /// unreadable index, an unreadable `-H` file, a malformed `-I`/`-O`/`-E`/`-L`/`-h` argument, or any
 /// I/O failure in the pipeline.
-pub fn run(mut args: MemArgs, argv: &[String]) -> anyhow::Result<()> {
+pub fn run(args: MemArgs, argv: &[String]) -> anyhow::Result<()> {
+    run_inner(args, argv, false)
+}
+
+/// CLI entry point. The process exits on startup failure, so regular-file reads can
+/// overlap index loading without leaving a reader in a long-lived embedded caller.
+#[doc(hidden)]
+pub fn run_cli(args: MemArgs, argv: &[String]) -> anyhow::Result<()> {
+    run_inner(args, argv, true)
+}
+
+fn run_inner(
+    mut args: MemArgs,
+    argv: &[String],
+    overlap_regular_reads: bool,
+) -> anyhow::Result<()> {
     // Wall-clock origin for the end-of-run traffic dump only; not on any hot path.
     let t_run = std::time::Instant::now();
     // `-p` reads mates interleaved from the first file; bwa ignores a second one, with this same
@@ -2375,8 +2596,6 @@ pub fn run(mut args: MemArgs, argv: &[String]) -> anyhow::Result<()> {
     if args.smart_pairing && args.reads2.take().is_some() {
         eprintln!("[W::main_mem] when '-p' is in use, the second query file is ignored.");
     }
-    reject_output_read_alias(&args)?;
-
     // ================= Long-read routing, before any bwa work =================
     //
     // `-x pacbio|pbref|ont2d` leaves this file entirely: bwa's long-read presets are a short-read
@@ -2388,6 +2607,7 @@ pub fn run(mut args: MemArgs, argv: &[String]) -> anyhow::Result<()> {
     // What still applies is what describes the file rather than the alignment: `-o`, `-R` and `-H`.
     if let Some(mode) = args.read_type.as_deref() {
         if let Some(preset) = crate::cmd_longread::preset_for(mode) {
+            reject_output_read_alias(&args)?;
             let mut reads = vec![args.reads.clone()];
             if let Some(r2) = args.reads2.clone() {
                 reads.push(r2);
@@ -2517,8 +2737,7 @@ pub fn run(mut args: MemArgs, argv: &[String]) -> anyhow::Result<()> {
 
     // ================= Check the cheap arguments before the index load =================
     //
-    // A bad `-R`/`-H`/`-I` or an unwritable `-o` fails here, not after seconds of index load (bwa
-    // fopens `-o` during getopt).
+    // Validate header and insert-size arguments before loading the index.
     let hdr_parts = extra_header_lines(&args)?;
     // `-I` fixes the insert-size distribution instead of inferring it per batch.
     // `Some` = use these four orientation stats for every batch, `None` = call `mem_pestat` per
@@ -2527,36 +2746,41 @@ pub fn run(mut args: MemArgs, argv: &[String]) -> anyhow::Result<()> {
         Some(s) => Some(parse_insert_size(s)?),
         None => None,
     };
-    // The sink. Written to directly for the header below, then MOVED into the pipeline's writer
-    // thread, which is the only thread that touches it afterwards.
-    let mut out = Output::open(args.output.as_deref(), n_threads, args.reference.as_deref())
-        .map_err(|e| match &args.output {
-            Some(path) => anyhow::anyhow!("-o {}: {e}", path.display()),
-            None => e,
-        })?;
+    Output::validate_options(args.output.as_deref(), args.reference.as_deref())?;
+    reject_output_read_alias(&args)?;
 
-    // ================= Start reading before loading the index =================
+    // ================= Prepare the reader for CLI overlap =================
     //
     // The reader opens the FASTQ, inflates it if gzipped and parses records; at the default `-K` on
     // a 16-thread run that first batch is 160M bases, which is on the order of a second of work. The
-    // index load is another ~1.8 s. Started here rather than inside the pipeline, the two overlap
-    // and the run pays for the longer of them instead of their sum.
+    // index load is another ~1.8 s. The CLI starts regular-file reads here to overlap those stages.
     //
-    // The channel is bounded at the same readahead depth as before, so the reader still cannot
-    // accumulate batches while the index loads: it fills the queue and blocks. Output is unaffected,
+    // The channel is bounded at the same readahead depth as before. During CLI overlap with
+    // index loading, it fills and blocks instead of accumulating batches. Output is unaffected,
     // since the batches, their order and their base ids are identical either way.
     let paired = args.reads2.is_some() || args.smart_pairing;
-    let (pe_batch_rx, se_batch_rx, reader) = if paired {
-        let (rx, h) = spawn_reader(pe_read_batches(
-            args.reads.clone(),
-            args.reads2.clone(),
-            k_batch,
-        ));
-        (Some(rx), None, h)
-    } else {
-        let (rx, h) = spawn_reader(se_read_batches(args.reads.clone(), k_batch));
-        (None, Some(rx), h)
+    let start_reader = || {
+        if paired {
+            let (rx, h) = spawn_reader(pe_read_batches(
+                args.reads.clone(),
+                args.reads2.clone(),
+                k_batch,
+            ));
+            (Some(rx), None, h)
+        } else {
+            let (rx, h) = spawn_reader(se_read_batches(args.reads.clone(), k_batch));
+            (None, Some(rx), h)
+        }
     };
+
+    // The CLI overlaps regular-file reads with loading. Embedded callers defer all reads
+    // until eager output setup and header formatting succeed. BAM/CRAM open their real writer
+    // later, so pipeline errors still need separate reader cleanup.
+    let early_reader = (overlap_regular_reads
+        && std::iter::once(args.reads.as_path())
+            .chain(args.reads2.as_deref())
+            .all(|p| p != Path::new("-") && p.is_file()))
+    .then(&start_reader);
 
     // ================= Load the index =================
     //
@@ -2654,6 +2878,15 @@ pub fn run(mut args: MemArgs, argv: &[String]) -> anyhow::Result<()> {
         h => h,
     };
 
+    reject_index_output_alias(&args)?;
+    // The sink. Written to directly for the header below, then MOVED into the pipeline's writer
+    // thread, which is the only thread that touches it afterwards.
+    let mut out = Output::open(args.output.as_deref(), n_threads, args.reference.as_deref())
+        .map_err(|e| match &args.output {
+            Some(path) => anyhow::anyhow!("-o {}: {e}", path.display()),
+            None => e,
+        })?;
+
     // ================= Write the header =================
     // The raw command line for `@PG CL:`. Single-space joined, so a quoted argument containing
     // spaces is not re-quoted; that matches what bwa writes.
@@ -2685,6 +2918,8 @@ pub fn run(mut args: MemArgs, argv: &[String]) -> anyhow::Result<()> {
         env!("CARGO_PKG_VERSION"),
         &command_line,
     )?;
+
+    let (pe_batch_rx, se_batch_rx, reader) = early_reader.unwrap_or_else(start_reader);
 
     // ================= Dispatch: paired-end leaves here, single-end continues below =================
     //
@@ -2733,8 +2968,7 @@ pub fn run(mut args: MemArgs, argv: &[String]) -> anyhow::Result<()> {
 
     // ================= Single-end pipeline =================
     //
-    // The reader for this path was already started above, before the index load; `se_batch_rx` is
-    // its receiving half.
+    // Take the receiver for the single-end reader.
     let batch_rx = se_batch_rx.expect("single-end branch always has the single-end receiver");
 
     // Main: seed -> chain -> BATCHED seed extension across the whole read batch (NEON backend),
@@ -2972,7 +3206,7 @@ fn check_alt_project(args: &MemArgs) -> anyhow::Result<Option<bool>> {
         }
     }
     if mode.is_some() {
-        let alt = format!("{}.alt", args.index_prefix.display());
+        let alt = alt_projection_path(&args.index_prefix);
         if let Err(e) = std::fs::File::open(&alt) {
             anyhow::bail!(
                 "--alt-project needs {}.alt: {e} (it reads the ALT contigs' alignments to the \
@@ -2994,7 +3228,7 @@ fn load_alt_project(
     primary: bool,
 ) -> anyhow::Result<MemOpt> {
     use bwa_mem::alt_lift::FailedInput;
-    let alt = std::path::PathBuf::from(format!("{}.alt", args.index_prefix.display()));
+    let alt = alt_projection_path(&args.index_prefix);
     let bed = args.alt_project_exclude_bed.as_deref();
     let (table, st) =
         bwa_mem::alt_lift::load(&alt, bns, bed).map_err(|(which, e)| match which {
@@ -3097,9 +3331,7 @@ fn load_meth_index(
     prefix: &std::path::Path,
     ignore_alt: bool,
 ) -> anyhow::Result<(FmIndex, BntSeq)> {
-    let text = prefix.to_string_lossy();
-    let orig = std::path::PathBuf::from(text.strip_suffix(".meth").unwrap_or(&text));
-    let seed = std::path::PathBuf::from(format!("{}.meth", orig.display()));
+    let (orig, seed) = meth_index_prefixes(prefix);
     let bns = if ignore_alt {
         BntSeq::load_without_alt(&orig)?
     } else {
@@ -3733,8 +3965,7 @@ fn run_pe(
     fm: &FmIndex,
     bns: &BntSeq,
     opt: &MemOpt,
-    // The reader is already running when this is called: `run` starts it before loading the index
-    // so the first batch's read, inflate and parse overlap the load. This is its receiving half.
+    // The paired-end reader has started. This is its receiver.
     batch_rx: std::sync::mpsc::Receiver<PeBatch>,
     k_batch: usize,
     out: Output,
@@ -4013,8 +4244,8 @@ fn run_pe(
         bufs
     };
 
-    // The reader is joined by `run`, which owns its handle: it started the thread before the index
-    // load, so it is also the place that observes a reader error.
+    // The caller owns the reader handle and checks it after successful pipeline completion.
+    // A pipeline error bypasses that join and needs separate cleanup.
     let overlap = batch_overlap_enabled(verbose);
     run_pipeline(out, overlap, batch_rx, process, verbose, k_batch)
 }
@@ -4353,6 +4584,33 @@ fn run_in_order<C: Send, R: Send>(chunks: Vec<C>, f: impl Fn(C) -> R + Sync) -> 
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn windows_file_id_fallback_requires_an_unsupported_query() {
+        use std::io;
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER};
+
+        let wide = (1, [1; 16]);
+        let unsupported = || io::Error::from_raw_os_error(ERROR_INVALID_PARAMETER as i32);
+        let denied = || io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32);
+        assert!(
+            super::compare_windows_file_ids(Ok(wide), Ok(wide), || panic!("legacy query")).unwrap()
+        );
+        assert!(
+            super::compare_windows_file_ids(Err(unsupported()), Ok(wide), || Ok(true)).unwrap()
+        );
+        assert!(
+            !super::compare_windows_file_ids(Ok(wide), Err(unsupported()), || Ok(false)).unwrap()
+        );
+        assert_eq!(
+            super::compare_windows_file_ids(Err(unsupported()), Err(denied()), || panic!(
+                "legacy query"
+            ))
+            .unwrap_err()
+            .raw_os_error(),
+            Some(ERROR_ACCESS_DENIED as i32)
+        );
+    }
     use super::*;
 
     /// The chunks tile `0..n` in order within `[min, max]` (only the last may be shorter), and
