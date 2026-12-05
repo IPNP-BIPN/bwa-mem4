@@ -222,10 +222,13 @@ dependencies = [
  "bwa-mem4-mem",
  "bwa-mem4-neon",
  "clap",
+ "libc",
  "libmimalloc-sys",
  "rammap-core",
  "rayon",
  "rust-htslib",
+ "rustix",
+ "windows-sys",
 ]
 
 [[package]]

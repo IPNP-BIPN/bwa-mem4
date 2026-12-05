@@ -227,7 +227,7 @@ fn main() -> anyhow::Result<()> {
         Cmd::Mem(args) => {
             #[cfg(feature = "mimalloc")]
             keep_freed_pages();
-            cmd_mem::run(args, &argv)
+            cmd_mem::run_cli(args, &argv)
         }
         Cmd::Version => {
             println!("{}", env!("CARGO_PKG_VERSION"));
