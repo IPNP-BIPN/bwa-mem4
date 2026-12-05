@@ -83,11 +83,725 @@ fn copy_index(dir: &Path) -> PathBuf {
     prefix
 }
 
+#[test]
+fn embedded_and_cli_reader_start_produce_the_same_records() {
+    use bwa_mem4::cmd_mem::{run, MemArgs};
+
+    let (dir, single) = scratch("embedded_reader_start");
+    let prefix = copy_index(&dir);
+    let sidecar = prefix.with_extension("alt");
+    let sidecar_bytes = b"20:2000000-2200000\t0\n";
+    std::fs::write(&sidecar, sidecar_bytes).unwrap();
+    let mate = dir.join("mate.fq");
+    let first = std::fs::read_to_string(&single).unwrap();
+    let pair_first = dir.join("pair-first.fq");
+    std::fs::write(&pair_first, first.replace("@r\n", "@r/1\n")).unwrap();
+    std::fs::write(&mate, first.replace("@r\n", "@r/2\n")).unwrap();
+    let interleaved = dir.join("interleaved.fq");
+    std::fs::write(
+        &interleaved,
+        std::fs::read_to_string(&pair_first).unwrap() + &std::fs::read_to_string(&mate).unwrap(),
+    )
+    .unwrap();
+
+    for (name, reads, reads2, smart_pairing, ignore_alt) in [
+        ("single", single.as_path(), None, false, false),
+        (
+            "paired",
+            pair_first.as_path(),
+            Some(mate.as_path()),
+            false,
+            false,
+        ),
+        ("interleaved", interleaved.as_path(), None, true, true),
+    ] {
+        let cli_output = dir.join(format!("{name}-cli.sam"));
+        let embedded_output = dir.join(format!("{name}-embedded.sam"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_bwa-mem4"));
+        command.args(["mem", "-t", "1", "-K", "300", "-o"]);
+        command.arg(&cli_output);
+        if smart_pairing {
+            command.arg("-p");
+        }
+        if ignore_alt {
+            command.arg("-j");
+        }
+        command.arg(&prefix).arg(reads);
+        if let Some(reads2) = reads2 {
+            command.arg(reads2);
+        }
+        let cli = command.output().unwrap();
+        assert!(
+            cli.status.success(),
+            "{}",
+            String::from_utf8_lossy(&cli.stderr)
+        );
+
+        let args = MemArgs {
+            index_prefix: prefix.clone(),
+            reads: reads.to_path_buf(),
+            reads2: reads2.map(Path::to_path_buf),
+            smart_pairing,
+            ignore_alt,
+            output: Some(embedded_output.clone()),
+            threads: 1,
+            k_batch: Some(300),
+            ..MemArgs::default()
+        };
+        run(args, &["bwa-mem4".into(), "mem".into()]).unwrap();
+        let records = |path: &Path| {
+            std::fs::read_to_string(path)
+                .unwrap()
+                .lines()
+                .filter(|line| !line.starts_with("@PG\t"))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let cli_records = records(&cli_output);
+        assert_eq!(cli_records, records(&embedded_output), "{name}");
+        assert_eq!(
+            cli_records
+                .iter()
+                .filter(|line| !line.starts_with('@'))
+                .count(),
+            if name == "single" { 1 } else { 2 },
+            "{name}"
+        );
+        assert_eq!(std::fs::read(&sidecar).unwrap(), sidecar_bytes);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Keep only the first `len` bytes of one index file.
 fn truncate(prefix: &Path, ext: &str, len: usize) {
     let path = format!("{}.{ext}", prefix.display());
     let bytes = std::fs::read(&path).unwrap();
     std::fs::write(&path, &bytes[..len]).unwrap();
+}
+
+#[test]
+fn index_and_alt_failures_do_not_touch_output_paths() {
+    let (dir, fq) = scratch("index_output");
+    let prefix = copy_index(&dir);
+    let sentinel = b"existing output must survive\n";
+
+    // A present but unreadable sidecar is fatal unless `-j` was requested. Neither a plain nor a
+    // BGZF destination may be created or truncated before that validation completes.
+    std::fs::create_dir(format!("{}.alt", prefix.display())).unwrap();
+    for name in ["existing.sam", "existing.sam.gz"] {
+        let path = dir.join(name);
+        std::fs::write(&path, sentinel).unwrap();
+        let out = mem(&[
+            "-o".as_ref(),
+            path.as_os_str(),
+            prefix.as_os_str(),
+            fq.as_os_str(),
+        ]);
+        assert_refused(&out, ".alt: cannot read:");
+        assert_eq!(std::fs::read(&path).unwrap(), sentinel, "{name}");
+    }
+    let absent = dir.join("absent.sam");
+    let out = mem(&[
+        "-o".as_ref(),
+        absent.as_os_str(),
+        prefix.as_os_str(),
+        fq.as_os_str(),
+    ]);
+    assert_refused(&out, ".alt: cannot read:");
+    assert!(
+        !absent.exists(),
+        "a refused run created {}",
+        absent.display()
+    );
+
+    // `-j` bypasses the sidecar entirely and therefore still produces the requested output.
+    let ignored = dir.join("ignored.sam");
+    let out = mem(&[
+        "-j".as_ref(),
+        "-o".as_ref(),
+        ignored.as_os_str(),
+        prefix.as_os_str(),
+        fq.as_os_str(),
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let sam = std::fs::read_to_string(ignored).unwrap();
+    assert!(sam.lines().any(|line| line.starts_with("@SQ\t")));
+    assert!(sam.lines().any(|line| {
+        let mut fields = line.split('\t');
+        fields.next() == Some("r")
+            && fields
+                .next()
+                .and_then(|f| f.parse::<u16>().ok())
+                .is_some_and(|flag| flag & 4 == 0)
+    }));
+
+    // The ordering applies to every index validation failure, not only the new ALT error.
+    std::fs::remove_dir(format!("{}.alt", prefix.display())).unwrap();
+    truncate(&prefix, "bwt.2bit.64", 10);
+    let damaged = dir.join("damaged.sam");
+    std::fs::write(&damaged, sentinel).unwrap();
+    let out = mem(&[
+        "-o".as_ref(),
+        damaged.as_os_str(),
+        prefix.as_os_str(),
+        fq.as_os_str(),
+    ]);
+    assert_refused(&out, ".bwt.2bit.64 is only 10 bytes");
+    assert_eq!(std::fs::read(&damaged).unwrap(), sentinel);
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn output_aliases_to_active_index_files_are_refused() {
+    let (dir, fq) = scratch("protected_index_outputs");
+    let prefix = copy_index(&dir);
+
+    for ext in ["pac", "ann"] {
+        let input = prefix.with_extension(ext);
+        let before = std::fs::read(&input).unwrap();
+        let alias = dir.join(format!("index-{ext}.sam"));
+        std::fs::hard_link(&input, &alias).unwrap();
+        let out = mem(&[
+            "-o".as_ref(),
+            alias.as_os_str(),
+            prefix.as_os_str(),
+            fq.as_os_str(),
+        ]);
+        assert_refused(&out, "same file as index input");
+        assert_eq!(std::fs::read(&input).unwrap(), before);
+    }
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn missing_active_alt_is_not_created_as_output() {
+    let (dir, fq) = scratch("missing_alt_output");
+    let prefix = copy_index(&dir);
+    let alt = prefix.with_extension("alt");
+    #[cfg(unix)]
+    let linked_alt = {
+        let linked_parent = dir.join("linked-parent");
+        std::os::unix::fs::symlink(&dir, &linked_parent).unwrap();
+        linked_parent.join(alt.file_name().unwrap())
+    };
+    for output in [
+        &alt,
+        #[cfg(unix)]
+        &linked_alt,
+    ] {
+        let out = mem(&[
+            "-o".as_ref(),
+            output.as_os_str(),
+            prefix.as_os_str(),
+            fq.as_os_str(),
+        ]);
+        assert_refused(&out, "reserved ALT sidecar");
+        assert!(!alt.exists());
+    }
+
+    let sidecar = b"20:2000000-2200000\t0\n";
+    std::fs::write(&alt, sidecar).unwrap();
+    for (extra, is_alt) in [(&[][..], true), (&["-j".as_ref()][..], false)] {
+        let out = mem(&[extra, &[prefix.as_os_str(), fq.as_os_str()]].concat());
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let sam = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(
+            sam.lines()
+                .any(|line| line.starts_with("@SQ\t") && line.ends_with("\tAH:*")),
+            is_alt
+        );
+        assert!(sam
+            .lines()
+            .any(|line| line.starts_with("r\t") && line.contains("\t150M\t")));
+        assert_eq!(std::fs::read(&alt).unwrap(), sidecar);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_active_alt_reserves_both_final_symlink_targets() {
+    use std::os::unix::fs::symlink;
+
+    let (dir, fq) = scratch("missing_alt_final_links");
+    let prefix = copy_index(&dir);
+    let alt = prefix.with_extension("alt");
+    let first = dir.join("out.sam");
+    let second = dir.join("hop.sam");
+    let relocated = dir.join("relocated.alt");
+    symlink("hop.sam", &first).unwrap();
+    symlink("t.alt", &second).unwrap();
+    let run = |output: &Path| {
+        mem(&[
+            "-o".as_ref(),
+            output.as_os_str(),
+            prefix.as_os_str(),
+            fq.as_os_str(),
+        ])
+    };
+    assert_refused(&run(&first), "reserved ALT sidecar");
+    assert!(!alt.try_exists().unwrap());
+
+    symlink("relocated.alt", &alt).unwrap();
+    assert_refused(&run(&relocated), "reserved ALT sidecar");
+    assert_refused(&run(&first), "reserved ALT sidecar");
+    assert!(!relocated.try_exists().unwrap());
+
+    // A dangling destination that names a different file remains usable.
+    let unrelated = dir.join("unrelated.sam");
+    symlink("result.sam", &unrelated).unwrap();
+    let out = run(&unrelated);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!relocated.try_exists().unwrap());
+    assert!(std::fs::read_to_string(dir.join("result.sam"))
+        .unwrap()
+        .contains("150M"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn missing_alt_case_variant_follows_directory_mode() {
+    let (dir, fq) = scratch("missing_alt_case_variant");
+    let prefix = copy_index(&dir);
+    let alt = prefix.with_extension("alt");
+    let alternate = dir.join("T.ALT");
+    // Measure the directory's actual lookup behavior using the existing lowercase ANN file.
+    let ignores_case = dir.join("T.ANN").try_exists().unwrap();
+    let args = [
+        "-o".as_ref(),
+        alternate.as_os_str(),
+        prefix.as_os_str(),
+        fq.as_os_str(),
+    ];
+    let out = mem(&args);
+    if ignores_case {
+        assert_refused(&out, "reserved ALT sidecar");
+        assert!(!alt.try_exists().unwrap());
+        assert!(!alternate.try_exists().unwrap());
+
+        let ignore_alt = mem(&["-j".as_ref(), args[0], args[1], args[2], args[3]]);
+        assert!(
+            ignore_alt.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ignore_alt.stderr)
+        );
+        assert!(alt.is_file());
+    } else {
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!alt.try_exists().unwrap());
+    }
+    assert!(alternate.is_file());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn missing_alt_reservation_follows_win32_final_name_normalization() {
+    let (dir, fq) = scratch("missing_alt_win32_names");
+    let prefix = copy_index(&dir);
+    let alt = prefix.with_extension("alt");
+    let run = |output: &Path| {
+        mem(&[
+            "-o".as_ref(),
+            output.as_os_str(),
+            prefix.as_os_str(),
+            fq.as_os_str(),
+        ])
+    };
+    for name in [
+        "t.alt.",
+        "t.alt ",
+        "t.alt. ",
+        "t.alt::$DATA",
+        "t.alt:payload",
+    ] {
+        assert_refused(&run(&dir.join(name)), "reserved ALT sidecar");
+        assert!(!alt.try_exists().unwrap());
+    }
+    let absolute = dir.canonicalize().unwrap();
+    assert_refused(&run(&absolute.join("t.alt::$DATA")), "reserved ALT sidecar");
+    assert!(!alt.try_exists().unwrap());
+
+    let other_stream = dir.join("other.sam:payload");
+    let out = run(&other_stream);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(std::fs::read_to_string(other_stream)
+        .unwrap()
+        .contains("150M"));
+    assert!(!alt.try_exists().unwrap());
+
+    // The same trailing period is part of the name in the verbatim namespace.
+    let verbatim = absolute.join("t.alt.");
+    let dotted_stream = dir.join("t.alt.::$DATA");
+    let out = run(&dotted_stream);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!alt.try_exists().unwrap());
+    assert!(std::fs::read_to_string(&verbatim).unwrap().contains("150M"));
+    std::fs::remove_file(&verbatim).unwrap();
+
+    let out = run(&verbatim);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!alt.try_exists().unwrap());
+    assert!(std::fs::read_to_string(&verbatim).unwrap().contains("150M"));
+    std::fs::remove_file(verbatim).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn distinct_alt_case_variant_needs_no_directory_read_permission() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let (dir, fq) = scratch("missing_alt_search_only");
+    let prefix = copy_index(&dir);
+    let alt = prefix.with_extension("alt");
+    let alternate = dir.join("T.ALT");
+    if dir.join("T.ANN").try_exists().unwrap() {
+        fs::remove_dir_all(&dir).unwrap();
+        return; // This control needs a case-sensitive directory.
+    }
+
+    let permissions = fs::metadata(&dir).unwrap().permissions();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o300)).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_bwa-mem4"))
+        .args(["mem", "-o"])
+        .arg(&alternate)
+        .arg(&prefix)
+        .arg(&fq)
+        .output();
+    fs::set_permissions(&dir, permissions).unwrap();
+    let out = out.unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!alt.try_exists().unwrap());
+    assert!(fs::read_to_string(alternate).unwrap().contains("\t150M\t"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn missing_alt_unicode_variant_follows_native_lookup() {
+    let (dir, fq) = scratch("missing_alt_unicode");
+    let original = copy_index(&dir);
+    let prefix = dir.join("caf\u{e9}");
+    for suffix in ["0123", "amb", "ann", "bwt.2bit.64", "pac"] {
+        std::fs::rename(
+            format!("{}.{suffix}", original.display()),
+            dir.join(format!("caf\u{e9}.{suffix}")),
+        )
+        .unwrap();
+    }
+    let alt = prefix.with_extension("alt");
+    let alternate = dir.join("cafe\u{301}.alt");
+    let equivalent = dir.join("cafe\u{301}.ann").try_exists().unwrap();
+    let out = mem(&[
+        "-o".as_ref(),
+        alternate.as_os_str(),
+        prefix.as_os_str(),
+        fq.as_os_str(),
+    ]);
+    if equivalent {
+        assert_refused(&out, "reserved ALT sidecar");
+        assert!(!alternate.try_exists().unwrap());
+    } else {
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(std::fs::read_to_string(&alternate)
+            .unwrap()
+            .contains("150M"));
+    }
+    assert!(!alt.try_exists().unwrap());
+    assert!(dir.read_dir().unwrap().all(|entry| !entry
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .starts_with(".mem4-alt-")));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn binary_output_options_are_validated_before_the_index() {
+    let (dir, fq) = scratch("bad_binary_output_options");
+    let missing_index = dir.join("missing");
+    #[cfg(feature = "hts-output")]
+    let (suffix, message) = ("cram", "CRAM output needs the reference FASTA");
+    #[cfg(not(feature = "hts-output"))]
+    let (suffix, message) = ("bam", "this build has no BAM/CRAM writer");
+    let output = dir.join("out").with_extension(suffix);
+    let out = mem(&[
+        "-o".as_ref(),
+        output.as_os_str(),
+        missing_index.as_os_str(),
+        fq.as_os_str(),
+    ]);
+    assert_refused(&out, message);
+    assert!(!output.exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(feature = "hts-output")]
+#[test]
+fn preload_is_rejected_as_binary_output() {
+    let (dir, fq) = scratch("preload_output");
+    let target = dir.join("sentinel.bam");
+    std::fs::write(&target, b"preserve").unwrap();
+    let output = format!("PreLoAd:{}", target.display());
+    let out = mem(&[
+        "-o".as_ref(),
+        output.as_ref(),
+        tiny().as_os_str(),
+        fq.as_os_str(),
+    ]);
+    assert_refused(&out, "read-only HTSlib input scheme");
+    assert_eq!(std::fs::read(&target).unwrap(), b"preserve");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(all(unix, feature = "hts-output"))]
+#[test]
+fn binary_file_uri_cannot_alias_an_active_index_file() {
+    let (dir, fq) = scratch("binary_index_alias");
+    let prefix = copy_index(&dir);
+    let pac = prefix.with_extension("pac");
+    let before = std::fs::read(&pac).unwrap();
+    let alias = dir.join("index.bam");
+    std::fs::hard_link(&pac, &alias).unwrap();
+    let output = format!("file://{}", alias.display());
+    let out = mem(&[
+        "-o".as_ref(),
+        output.as_ref(),
+        prefix.as_os_str(),
+        fq.as_os_str(),
+    ]);
+    assert_refused(&out, "same file as index input");
+    assert_eq!(std::fs::read(&pac).unwrap(), before);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn output_cannot_alias_either_methylation_pac() {
+    let (dir, fq) = scratch("methylation_index_alias");
+    let reference = dir.join("reference.fa");
+    std::fs::copy(tiny(), &reference).unwrap();
+    let built = Command::new(env!("CARGO_BIN_EXE_bwa-mem4"))
+        .args(["index", "--meth"])
+        .arg(&reference)
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    for suffix in ["pac", "meth.pac"] {
+        let pac = dir.join(format!("reference.fa.{suffix}"));
+        let before = std::fs::read(&pac).unwrap();
+        let alias = dir.join(format!("index-{suffix}.sam"));
+        std::fs::hard_link(&pac, &alias).unwrap();
+        let out = mem(&[
+            "--meth".as_ref(),
+            "-o".as_ref(),
+            alias.as_os_str(),
+            reference.as_os_str(),
+            fq.as_os_str(),
+        ]);
+        assert_refused(&out, "same file as index input");
+        assert_eq!(std::fs::read(&pac).unwrap(), before);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(unix)]
+struct StartupChild(std::process::Child);
+
+#[cfg(unix)]
+impl StartupChild {
+    fn wait(&mut self) -> std::process::ExitStatus {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                return status;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "MEM4 startup probe timed out"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for StartupChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn eager_output_failure_leaves_stdin_unread() {
+    use std::io::Read;
+    use std::os::{fd::OwnedFd, unix::net::UnixStream};
+
+    let (dir, fq) = scratch("unread_stdin");
+    let (reader, mut writer) = UnixStream::pair().unwrap();
+    let data = std::fs::read(fq).unwrap();
+    writer.write_all(&data).unwrap();
+    writer.shutdown(std::net::Shutdown::Write).unwrap();
+    let stdin: OwnedFd = reader.try_clone().unwrap().into();
+    let mut child = StartupChild(
+        Command::new(env!("CARGO_BIN_EXE_bwa-mem4"))
+            .args(["mem", "-t", "2", "-o"])
+            .arg(&dir)
+            .arg(tiny())
+            .arg("-")
+            .stdin(Stdio::from(stdin))
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    assert_eq!(child.wait().code(), Some(1));
+    let mut diagnostic = String::new();
+    child
+        .0
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut diagnostic)
+        .unwrap();
+    assert!(diagnostic.contains("-o "), "{diagnostic}");
+    assert_eq!(
+        rustix::io::ioctl_fionread(&reader).unwrap(),
+        data.len() as u64
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn fifo_input_waits_for_eager_output_setup() {
+    use rustix::fs::{open, Mode, OFlags};
+    use rustix::io::Errno;
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+
+    let (dir, fq) = scratch("fifo_output_setup");
+    let prefix = copy_index(&dir);
+    let ann = std::fs::read_to_string(prefix.with_extension("ann")).unwrap();
+    let contig = ann
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap();
+    std::fs::write(prefix.with_extension("alt"), format!("{contig}\n")).unwrap();
+    let progress = dir.join("progress.log");
+    let input = dir.join("input.fq");
+    let output = dir.join("output.sam");
+    for path in [&input, &output] {
+        assert!(Command::new("mkfifo").arg(path).status().unwrap().success());
+    }
+    let mut child = StartupChild(
+        Command::new(env!("CARGO_BIN_EXE_bwa-mem4"))
+            .args(["mem", "-t", "2", "-v", "3", "-o"])
+            .arg(&output)
+            .arg(&prefix)
+            .arg(&input)
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&progress).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let open_input = || open(&input, OFlags::WRONLY | OFlags::NONBLOCK, Mode::empty());
+    // The ALT message is emitted after loading the index and before opening the blocked output.
+    let ready_deadline = Instant::now() + Duration::from_secs(10);
+    while !std::fs::read_to_string(&progress)
+        .unwrap()
+        .contains("read 1 ALT contigs")
+    {
+        assert!(child.0.try_wait().unwrap().is_none());
+        assert!(
+            Instant::now() < ready_deadline,
+            "MEM4 did not reach output setup"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let deadline = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < deadline {
+        assert!(child.0.try_wait().unwrap().is_none());
+        assert_eq!(
+            open_input().err(),
+            Some(Errno::NXIO),
+            "input FIFO was opened early"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut sink = std::fs::File::from(
+        open(&output, OFlags::RDONLY | OFlags::NONBLOCK, Mode::empty()).unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let source = loop {
+        match open_input() {
+            Ok(fd) => break fd,
+            Err(Errno::NXIO)
+                if Instant::now() < deadline && child.0.try_wait().unwrap().is_none() =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            other => panic!("input FIFO did not become ready after output setup: {other:?}"),
+        }
+    };
+    std::fs::File::from(source)
+        .write_all(&std::fs::read(fq).unwrap())
+        .unwrap();
+    assert!(child.wait().success());
+    let mut sam = String::new();
+    sink.read_to_string(&mut sam).unwrap();
+    assert_eq!(sam.lines().filter(|line| !line.starts_with('@')).count(), 1);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
