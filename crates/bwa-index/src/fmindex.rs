@@ -928,7 +928,7 @@ impl FmIndex {
         // Named here because the alternative is a bare "failed to fill whole buffer".
         let damaged = |what: String| {
             bwa_core::Error::IndexFormat(format!(
-                "index {}: {what}. The file is damaged or incomplete; re-run `bwa-mem4 index`.",
+                "index {}: {what}. The file is damaged or incomplete. Rebuild under a fresh prefix.",
                 prefix.display()
             ))
         };

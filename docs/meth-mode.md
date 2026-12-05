@@ -59,8 +59,10 @@ genome:
 `mem --meth` needs `genome.fa.{amb,ann,pac}` and `genome.fa.meth.{amb,ann,pac,bwt.2bit.64}`.
 `index --meth --meth-only` writes just those seven, without `genome.fa.bwt.2bit.64`, which only
 plain `mem` reads. Neither index gets a `.0123`. `-p PREFIX` writes the index elsewhere and copies
-the FASTA's `.alt` beside it. An existing index is refused unless `--force`. You may also pass the
-`.meth` prefix itself as the index.
+the FASTA's `.alt` beside it. You may also pass the `.meth` prefix itself as the index.
+Build under a fresh prefix. An existing base or seed index is refused, including with `--force`.
+An interrupted build can leave `.b4lock` markers and incomplete files. Use a fresh prefix, or
+remove verified incomplete artifacts only when no readers or builders are using either prefix.
 
 These are the same files bwa-mem3 0.18 writes. They are byte-identical except for the 8-byte
 footer that bwa-mem3 appends to `.bwt.2bit.64` and the format does not need. Each tool loads the
