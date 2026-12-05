@@ -843,7 +843,7 @@ fn rd_i64(bytes: &[u8], cursor: &mut usize) -> i64 {
 ///
 /// # Errors
 /// The first chunk read that fails or hits end-of-file early. A short file is an error here, not a
-/// partially filled buffer: the caller is about to `set_len` on these bytes.
+/// partially filled buffer.
 #[cfg(unix)]
 fn read_at_parallel(file: &std::fs::File, offset: u64, dst: &mut [u8]) -> Result<()> {
     use std::os::unix::fs::FileExt;
@@ -889,6 +889,108 @@ fn read_exact_at(file: &std::fs::File, offset: u64, dst: &mut [u8]) -> Result<()
 #[cfg(not(unix))]
 fn read_exact_at(file: &std::fs::File, offset: u64, dst: &mut [u8]) -> Result<()> {
     read_at_parallel(file, offset, dst)
+}
+
+// These 64-bit Unix ABIs use a signed 64-bit off_t and the plain pread symbol.
+#[cfg(all(
+    target_pointer_width = "64",
+    target_endian = "little",
+    any(target_os = "linux", target_os = "macos")
+))]
+fn pread_sa_chunk(
+    file: &std::fs::File,
+    offset: u64,
+    dst: &mut [std::mem::MaybeUninit<u32>],
+) -> std::io::Result<()> {
+    use std::ffi::{c_int, c_void};
+    use std::io::{Error, ErrorKind};
+    use std::os::fd::AsRawFd;
+
+    unsafe extern "C" {
+        fn pread(fd: c_int, buf: *mut c_void, count: usize, offset: i64) -> isize;
+    }
+
+    let bytes = std::mem::size_of_val(dst);
+    let mut filled = 0;
+    while filled < bytes {
+        let file_offset = offset
+            .checked_add(filled as u64)
+            .and_then(|pos| i64::try_from(pos).ok())
+            .ok_or_else(|| {
+                Error::new(ErrorKind::InvalidInput, "suffix-array read offset overflow")
+            })?;
+        // Darwin rejects requests above INT_MAX. Linux may return a shorter successful read.
+        let count = (bytes - filled).min(i32::MAX as usize);
+        // SAFETY: dst is an exclusive chunk of writable spare capacity. This pointer and count
+        // stay within that chunk. pread writes the bytes it returns without reading the buffer.
+        let read = unsafe {
+            pread(
+                file.as_raw_fd(),
+                dst.as_mut_ptr().cast::<u8>().add(filled).cast(),
+                count,
+                file_offset,
+            )
+        };
+        if read < 0 {
+            let error = Error::last_os_error();
+            if error.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if read == 0 {
+            return Err(ErrorKind::UnexpectedEof.into());
+        }
+        filled += read as usize;
+    }
+    Ok(())
+}
+
+#[cfg(all(
+    target_pointer_width = "64",
+    target_endian = "little",
+    any(target_os = "linux", target_os = "macos")
+))]
+fn read_sa_words(
+    file: &std::fs::File,
+    offset: u64,
+    dst: &mut [std::mem::MaybeUninit<u32>],
+) -> std::io::Result<()> {
+    let workers = rayon::current_num_threads().max(1);
+    let chunk = (dst.len() / workers).max((8 << 20) / size_of::<u32>());
+    dst.par_chunks_mut(chunk)
+        .enumerate()
+        .try_for_each(|(i, part)| {
+            let chunk_offset = offset
+                .checked_add((i * chunk * size_of::<u32>()) as u64)
+                .ok_or(std::io::ErrorKind::InvalidInput)?;
+            pread_sa_chunk(file, chunk_offset, part)
+        })
+}
+
+#[cfg(not(all(
+    target_pointer_width = "64",
+    target_endian = "little",
+    any(target_os = "linux", target_os = "macos")
+)))]
+fn read_sa_words(
+    file: &std::fs::File,
+    offset: u64,
+    dst: &mut [std::mem::MaybeUninit<u32>],
+) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = file.try_clone()?;
+    file.seek(SeekFrom::Start(offset))?;
+    let mut scratch = [0u8; 64 << 10];
+    for part in dst.chunks_mut(scratch.len() / size_of::<u32>()) {
+        let bytes = &mut scratch[..std::mem::size_of_val(part)];
+        file.read_exact(bytes)?;
+        for (word, bytes) in part.iter_mut().zip(bytes.as_chunks::<4>().0) {
+            word.write(u32::from_le_bytes(*bytes));
+        }
+    }
+    Ok(())
 }
 
 impl FmIndex {
@@ -1132,27 +1234,20 @@ impl FmIndex {
                 },
             )?;
 
-        // Low 32 bits of each sampled SA entry; `ls_bytes` is its BYTE length (4 per element).
-        //
-        // Rust, for the read that follows. In plain terms: reserve the exact memory, aim the file
-        // read straight at it, then declare it filled. `with_capacity(n)` reserves room without
-        // creating any element, `from_raw_parts_mut` views that room as bytes, and `set_len(n)`
-        // afterwards is the promise that all `n` now hold real data. Reading into a `Vec<u8>` and
-        // converting would be safe, and would hold both copies at once.
+        // Low 32 bits of each sampled SA entry. Hint before the first write to the allocation.
         let mut sa_ls_word = Vec::<u32>::with_capacity(sa_size);
-        // SAFETY: the slice covers exactly the capacity just reserved, `u32` has no invalid bit
-        // patterns, and `read_at_parallel` fills all of it or returns an error before `set_len`.
+        // SAFETY: the hinted bytes lie inside the live allocation. The hint does not access them.
         unsafe {
-            let dst = std::slice::from_raw_parts_mut(sa_ls_word.as_mut_ptr() as *mut u8, ls_bytes);
-            // 3.1 GB on GRCh38: the other half of every `get_sa` lookup.
-            crate::hugepage::advise_hugepage(sa_ls_word.as_ptr() as *const u8, ls_bytes);
-            read_at_parallel(
-                &bwt_file,
-                HEADER_BYTES + cp_bytes as u64 + sa_size as u64,
-                dst,
-            )?;
-            sa_ls_word.set_len(sa_size);
+            crate::hugepage::advise_hugepage(sa_ls_word.as_ptr().cast(), ls_bytes);
         }
+        read_sa_words(
+            &bwt_file,
+            HEADER_BYTES + cp_bytes as u64 + sa_size as u64,
+            &mut sa_ls_word.spare_capacity_mut()[..sa_size],
+        )?;
+        // SAFETY: every disjoint chunk was filled before read_sa_words returned Ok, and every
+        // initialized four-byte pattern is a valid u32. On error the vector still has length zero.
+        unsafe { sa_ls_word.set_len(sa_size) };
 
         // ---- The reference, memory-mapped from the 2-bit `.pac` -------------------------------
         // `.pac` (forward only, 2 bits/base, ~L/4 bytes) rather than `.0123` (forward++RC, one
@@ -2946,6 +3041,19 @@ mod tests {
                 assert_eq!((full.k, full.s), (konly.k, konly.s), "k {k} s {s} a {a}");
             }
         }
+    }
+
+    #[test]
+    fn sa_word_read_rejects_a_short_chunk() {
+        let file = std::fs::File::open(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../testdata/tiny/tiny.fa.bwt.2bit.64"
+        ))
+        .unwrap();
+        let offset = file.metadata().unwrap().len() - 3;
+        let mut dst = [std::mem::MaybeUninit::<u32>::uninit(); 2];
+        let error = read_sa_words(&file, offset, &mut dst).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
     }
 
     #[test]
