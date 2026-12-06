@@ -228,6 +228,7 @@ dependencies = [
  "rayon",
  "rust-htslib",
  "rustix",
+ "tempfile",
  "windows-sys",
 ]
 
