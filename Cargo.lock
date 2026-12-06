@@ -378,9 +378,8 @@ dependencies = [
 
 [[package]]
 name = "caps-sa"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "be62f8675f16876a7f29cfd8b26cc18dcc52eca05a8428d530cc7036b2269f30"
+version = "0.7.0"
+source = "git+https://github.com/Br3ach/caps-sa?rev=e03b8df8bc9eb498393a6bc16f96b802568a7982#e03b8df8bc9eb498393a6bc16f96b802568a7982"
 dependencies = [
  "rayon",
  "tempfile",
