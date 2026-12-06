@@ -11,8 +11,9 @@ REF="${REF:-/Users/benjamin/Database/VEP_database/Homo_sapiens.GRCh38.dna.primar
 REGION="${REGION:-20}"
 NREADS="${NREADS:-5000}"
 THREADS="${THREADS:-8}"
-W=work8
-mkdir -p "$W"
+W="${W:-work8/$(date +%Y%m%d-%H%M%S)-$$}"
+mkdir -p "$(dirname "$W")"
+mkdir "$W"
 
 cargo build --release --quiet
 OURS=target/release/bwa-mem4

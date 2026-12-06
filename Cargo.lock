@@ -228,6 +228,7 @@ dependencies = [
  "rayon",
  "rust-htslib",
  "rustix",
+ "tempfile",
  "windows-sys",
 ]
 
@@ -271,10 +272,12 @@ version = "4.5.0"
 dependencies = [
  "bwa-mem4-core",
  "caps-sa",
+ "libc",
  "libsais",
  "libsais-rs",
  "memmap2",
  "rayon",
+ "tempfile",
 ]
 
 [[package]]
