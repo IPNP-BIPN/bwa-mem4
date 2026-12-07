@@ -589,9 +589,9 @@ impl PrefixReservation {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 return Err(Error::Other(format!(
-                    "index build marker exists: {}; another build may be running, or a previous \
-                     build was interrupted",
-                    path.display()
+                    "index build marker exists: {}; {}",
+                    path.display(),
+                    marker_diagnosis(&prefix, &path)
                 )));
             }
             Err(error) => return Err(error.into()),
@@ -625,6 +625,63 @@ impl PrefixReservation {
         std::fs::remove_file(&self.path)?;
         self.active = false;
         Ok(())
+    }
+}
+
+/// Explain a marker found at acquire time. Never removes anything: the marker records only a PID,
+/// so a build on another host sharing this filesystem is indistinguishable from a dead one here.
+fn marker_diagnosis(prefix: &Path, marker: &Path) -> String {
+    let pid = std::fs::read_to_string(marker)
+        .ok()
+        .and_then(|text| text.trim().strip_prefix("pid=")?.parse::<u32>().ok());
+    let leftovers: Vec<String> = INDEX_EXTENSIONS
+        .iter()
+        .map(|ext| sibling(prefix, ext))
+        .filter(|path| path.symlink_metadata().is_ok())
+        .map(|path| path.display().to_string())
+        .collect();
+    let leftovers = if leftovers.is_empty() {
+        String::new()
+    } else {
+        format!(" Files it may have left: {}.", leftovers.join(", "))
+    };
+    match pid.map(|pid| (pid, process_running(pid))) {
+        Some((pid, Some(false))) => format!(
+            "the build that created it (pid {pid}) is not running on this host, so it was \
+             interrupted, unless it ran on another host sharing this filesystem.{leftovers} \
+             Once no build is running, delete the marker and those files, then rebuild"
+        ),
+        Some((pid, _)) => format!(
+            "build pid {pid} may still be running, or a previous build was interrupted.\
+             {leftovers}"
+        ),
+        None => {
+            format!("another build may be running, or a previous build was interrupted.{leftovers}")
+        }
+    }
+}
+
+/// Whether `pid` names a live process on this host, or `None` where that cannot be told.
+fn process_running(pid: u32) -> Option<bool> {
+    #[cfg(unix)]
+    {
+        let pid = libc::pid_t::try_from(pid).ok().filter(|&pid| pid > 0)?;
+        // SAFETY: signal 0 performs only the existence and permission check; nothing is sent.
+        if unsafe { libc::kill(pid, 0) } == 0 {
+            return Some(true);
+        }
+        // EPERM: the process exists but belongs to someone else.
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::ESRCH) => Some(false),
+            Some(libc::EPERM) => Some(true),
+            _ => None,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        // shortcut: no liveness check on Windows; the message stays the generic one there.
+        let _ = pid;
+        None
     }
 }
 
@@ -1883,6 +1940,29 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// A marker left by a killed build names the dead PID and the partial files, and removes nothing.
+    #[cfg(unix)]
+    #[test]
+    fn dead_builder_marker_is_explained_not_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = dir.path().join("t");
+        let marker = sibling(&prefix, BUILD_MARKER_EXTENSION);
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        std::fs::write(&marker, format!("pid={pid}\n")).unwrap();
+        std::fs::write(sibling(&prefix, "pac"), b"partial").unwrap();
+
+        let err = match IndexBuildReservation::acquire(&prefix) {
+            Ok(_) => panic!("acquired a prefix with a leftover marker"),
+            Err(error) => error.to_string(),
+        };
+        assert!(err.contains(&format!("pid {pid}) is not running")), "{err}");
+        assert!(err.contains("t.pac"), "{err}");
+        assert!(marker.exists());
+        assert_eq!(std::fs::read(sibling(&prefix, "pac")).unwrap(), b"partial");
+    }
+
     #[test]
     fn build_marker_serializes_builders_and_is_removed() {
         let dir = std::env::temp_dir().join(format!(
@@ -1903,6 +1983,8 @@ mod tests {
             Err(error) => error.to_string(),
         };
         assert!(err.contains("build marker exists"), "{err}");
+        #[cfg(unix)]
+        assert!(err.contains("may still be running"), "{err}");
         assert!(marker.exists());
         first.finish().unwrap();
         assert!(!marker.exists());
