@@ -222,10 +222,14 @@ dependencies = [
  "bwa-mem4-mem",
  "bwa-mem4-neon",
  "clap",
+ "libc",
  "libmimalloc-sys",
  "rammap-core",
  "rayon",
  "rust-htslib",
+ "rustix",
+ "tempfile",
+ "windows-sys",
 ]
 
 [[package]]
@@ -257,6 +261,7 @@ dependencies = [
 name = "bwa-mem4-extend"
 version = "4.5.0"
 dependencies = [
+ "bwa-mem4-core",
  "gungraun",
  "hyalite",
 ]
@@ -267,10 +272,12 @@ version = "4.5.0"
 dependencies = [
  "bwa-mem4-core",
  "caps-sa",
+ "libc",
  "libsais",
  "libsais-rs",
  "memmap2",
  "rayon",
+ "tempfile",
 ]
 
 [[package]]
@@ -302,6 +309,7 @@ dependencies = [
 name = "bwa-mem4-neon"
 version = "4.5.0"
 dependencies = [
+ "bwa-mem4-core",
  "bwa-mem4-extend",
 ]
 
@@ -370,9 +378,8 @@ dependencies = [
 
 [[package]]
 name = "caps-sa"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "be62f8675f16876a7f29cfd8b26cc18dcc52eca05a8428d530cc7036b2269f30"
+version = "0.7.0"
+source = "git+https://github.com/Br3ach/caps-sa?rev=e03b8df8bc9eb498393a6bc16f96b802568a7982#e03b8df8bc9eb498393a6bc16f96b802568a7982"
 dependencies = [
  "rayon",
  "tempfile",

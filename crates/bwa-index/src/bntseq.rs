@@ -61,8 +61,9 @@
 //! | `#[derive(Debug, Clone)]` on the records | `Debug` gives `{:?}` printing, used by test failure messages; `Clone` an explicit deep copy. Neither is implicit in Rust, which is why they are requested by name. |
 //! | `.iter().filter(..).count()` | an iterator chain that reads as a sentence and compiles to the loop you would have written. No intermediate vector is built: `filter` yields lazily and `count` consumes. |
 
+use crate::build::sibling;
 use bwa_core::{Error, Result};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// One reference contig (from `.ann`), the C's `bntann1_t`.
 #[derive(Debug, Clone)]
@@ -164,16 +165,39 @@ impl BntSeq {
     /// A fully populated `BntSeq` (both the contig table and the hole table). Errors are I/O errors
     /// from either file, or [`Error::IndexFormat`] when a field is missing or unparseable.
     pub fn load(prefix: &Path) -> Result<Self> {
+        let mut bns = Self::load_without_alt(prefix)?;
+        // `<prefix>.alt` is OPTIONAL (`bntseq.cpp:200` opens it and carries on if the open fails),
+        // so its absence leaves every contig non-ALT. Any other failure is an error: treating an
+        // unreadable `.alt` as absent silently changes every alignment to an ALT contig.
+        let alt_path = sibling(prefix, "alt");
+        match std::fs::read(&alt_path) {
+            Ok(alt) => {
+                if bns.apply_alt(&alt) == 0 {
+                    return Err(Error::IndexFormat(format!(
+                        "{}: names none of the index's contigs (empty, or from another \
+                         reference); fix or remove it, or pass -j to ignore ALT contigs",
+                        alt_path.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(Error::IndexFormat(format!(
+                    "{}: cannot read: {e} (pass -j to ignore ALT contigs)",
+                    alt_path.display()
+                )))
+            }
+        }
+        Ok(bns)
+    }
+
+    /// [`Self::load`] without reading `<prefix>.alt`: every contig is primary assembly. For
+    /// `mem -j`, which must not depend on the `.alt` being readable.
+    pub fn load_without_alt(prefix: &Path) -> Result<Self> {
         let ann = std::fs::read(sibling(prefix, "ann"))?;
         let amb = std::fs::read_to_string(sibling(prefix, "amb"))?;
         let mut bns = parse_ann(&ann)?;
         parse_amb(&amb, &mut bns)?;
-        // `<prefix>.alt` is OPTIONAL (`bntseq.cpp:200` opens it and carries on if the open fails),
-        // so its absence is not an error and leaves every contig non-ALT.
-        let alt_path = sibling(prefix, "alt");
-        if let Ok(alt) = std::fs::read_to_string(&alt_path) {
-            bns.apply_alt(&alt);
-        }
         bns.build_rid_buckets();
         Ok(bns)
     }
@@ -211,40 +235,34 @@ impl BntSeq {
     /// Splitting on ASCII whitespace here would differ: it would also split on spaces, and a contig
     /// name containing a space cannot exist (`.ann` stores the name up to the first space), so the
     /// two agree on every name that can actually match.
-    fn apply_alt(&mut self, alt: &str) {
+    ///
+    /// Parsed as bytes: the unused fields need not be UTF-8. Returns how many contigs it marked.
+    fn apply_alt(&mut self, alt: &[u8]) -> usize {
         // Name -> index, built once. The C builds the same hash over `bns->anns[i].name`.
-        let by_name: std::collections::HashMap<&str, usize> = self
+        let by_name: std::collections::HashMap<&[u8], usize> = self
             .contigs
             .iter()
             .enumerate()
-            .map(|(i, c)| (c.name.as_str(), i))
+            .map(|(i, c)| (c.name.as_bytes(), i))
             .collect();
         // Collected first, then applied: `by_name` borrows the contig names, so the marking cannot
         // run inside the same loop.
         let mut hits = Vec::new();
-        for line in alt.split(['\n', '\r']) {
-            // First field only. `split('\t').next()` on a line with no tab yields the whole line,
+        for line in alt.split(|&b| b == b'\n' || b == b'\r') {
+            // First field only. `split(..).next()` on a line with no tab yields the whole line,
             // which is what the C's character loop does when the line ends before any tab.
-            let name = line.split('\t').next().unwrap_or("");
-            if name.is_empty() || name.starts_with('@') {
+            let name = line.split(|&b| b == b'\t').next().unwrap_or(&[]);
+            if name.is_empty() || name.starts_with(b"@") {
                 continue;
             }
             if let Some(&i) = by_name.get(name) {
                 hits.push(i);
             }
         }
-        for i in hits {
+        for &i in &hits {
             self.contigs[i].is_alt = true;
         }
-    }
-
-    /// Clear every contig's ALT flag, for `mem -j` ("treat ALT contigs as part of the primary
-    /// assembly"). Port of `fastmap.cpp:907`, which likewise clears the flags AFTER the index is
-    /// loaded rather than skipping the file: same result, and it keeps the one parse path.
-    pub fn ignore_alt(&mut self) {
-        for c in self.contigs.iter_mut() {
-            c.is_alt = false;
-        }
+        hits.len()
     }
 
     /// Number of ALT contigs, i.e. what bwa reports as `* Read N ALT contigs` (`bwa.cpp:419`).
@@ -478,25 +496,6 @@ impl BntSeq {
             -1
         }
     }
-}
-
-/// Build the path `<prefix>.<ext>`, the naming scheme every bwa index file follows.
-///
-/// # Parameters
-///
-/// * `prefix`: the index prefix (the indexed FASTA's path), as given on the command line.
-/// * `ext`: the extension WITHOUT its leading dot, e.g. `"ann"` or `"amb"`.
-///
-/// # Returns
-///
-/// `prefix` with `"." + ext` appended. It appends to the OS string rather than using
-/// `Path::with_extension`, which would REPLACE an existing extension: `ref.fa` must become
-/// `ref.fa.ann`, not `ref.ann`.
-fn sibling(prefix: &Path, ext: &str) -> PathBuf {
-    let mut s = prefix.as_os_str().to_owned();
-    s.push(".");
-    s.push(ext);
-    PathBuf::from(s)
 }
 
 /// Wrap a description of a malformed index file into the crate's error type.

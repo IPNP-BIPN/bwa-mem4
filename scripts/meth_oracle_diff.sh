@@ -6,8 +6,7 @@
 #   scripts/meth_oracle_diff.sh
 #
 # FORK    the fork's binary [reference/bwa-mem3-cpp/bwa-mem3.arm64]
-# GENOME  a GRCh38 FASTA with .fai (contigs 20, 22, MT), only needed to build work/meth/ref.fa
-#         the first time [work/giab/genome.fa]
+# GENOME  a GRCh38 FASTA with .fai (contigs 20, 22, MT) [work/giab/genome.fa]
 # PAIRS   simulated pairs per library [5000]
 # OURS    our binary [target/release/bwa-mem4, built first]
 #
@@ -19,8 +18,10 @@ cd "$(dirname "$0")/.."
 FORK="${FORK:-reference/bwa-mem3-cpp/bwa-mem3.arm64}"
 GENOME="${GENOME:-work/giab/genome.fa}"
 PAIRS="${PAIRS:-5000}"
-W=work/meth
-mkdir -p "$W/fork" "$W/ours" "$W/sim" "$W/out"
+W="${W:-work/meth/$(date +%Y%m%d-%H%M%S)-$$}"
+mkdir -p "$(dirname "$W")"
+mkdir "$W"
+mkdir "$W/fork" "$W/ours" "$W/sim" "$W/out"
 [ -x "$FORK" ] || { echo "no fork binary at $FORK (set FORK=)" >&2; exit 1; }
 
 if [ ! -s "$W/ref.fa" ]; then
@@ -57,7 +58,7 @@ fi
 
 echo "[index] fork and ours, --meth"
 # From 0.18 the fork refuses to overwrite an index (`--force`) and deletes `.meth.fa` unless kept.
-for t in fork ours; do rm -f "$W/$t/ref.fa".*; cp "$W/ref.fa" "$W/$t/ref.fa"; done
+for t in fork ours; do cp "$W/ref.fa" "$W/$t/ref.fa"; done
 "$FORK" index --meth --keep-meth-fasta "$W/fork/ref.fa" > /dev/null 2>&1
 "$OURS" index --meth --keep-meth-fasta "$W/ours/ref.fa" 2> /dev/null
 for f in ref.fa.meth.fa ref.fa.pac ref.fa.ann ref.fa.amb ref.fa.meth.pac ref.fa.meth.ann ref.fa.meth.amb; do
@@ -71,7 +72,6 @@ done
 echo "  identical (bwt files up to the fork's footer)"
 echo "[index] --meth-only, -p elsewhere"
 mkdir -p "$W/fork_min" "$W/ours_min"
-rm -f "$W"/fork_min/ref.* "$W"/ours_min/ref.*
 "$FORK" index --meth --meth-only -p "$W/fork_min/ref" "$W/ref.fa" > /dev/null 2>&1
 "$OURS" index --meth --meth-only -p "$W/ours_min/ref" "$W/ref.fa" 2> /dev/null
 [ "$(ls "$W/fork_min")" = "$(ls "$W/ours_min")" ] || { echo "  --meth-only file sets DIFFER" >&2; exit 1; }

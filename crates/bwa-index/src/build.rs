@@ -80,13 +80,13 @@
 //!
 //! | Construct | What it means |
 //! |-----------|---------------|
-//! | `File::create(..).and_then(|f| BufWriter::new(f).write_all(..))?` | `BufWriter` batches many small writes into one syscall each; `and_then` chains the two fallible steps; `?` propagates either failure. Writing the `.pac` byte by byte unbuffered would be dominated by syscall overhead. |
+//! | `OpenOptions::new().create_new(true)` | atomically creates an output only when no directory entry already has that name. This prevents a path that appeared after the prefix preflight from being truncated. |
 //! | `OsString` | a filename as the operating system represents it, which is not guaranteed to be valid UTF-8. Used to append extensions to the index prefix without assuming the user's path is text. |
 //! | `write!` / `writeln!` to a `BufWriter` | formatted output whose exact spacing has to match the C's `printf`. The macros are the formatting layer; the byte-identity traps they hide are documented at each call site. |
 //! | `&[u8]` parameters everywhere | the big arrays are passed as borrowed slices, so no stage copies the genome to hand it to the next one. |
 
 use std::ffi::OsString;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
@@ -251,6 +251,7 @@ const SENTINEL_CODE: u8 = 4;
 /// Padding symbol for BWT rows past the end of the last checkpoint block: the C's `DUMMY_CHAR`
 /// (`FMI_search.h:44`). Like the sentinel it sets no bit anywhere, so padded rows are simply
 /// absent from every base's bitmap.
+#[cfg(not(feature = "capsa"))]
 const DUMMY_CHAR: u8 = 6;
 
 /// One FASTA record as read: `>name comment` plus the concatenated sequence lines (whitespace
@@ -325,8 +326,9 @@ struct AmbRec {
 ///
 /// * `fasta`: path to an existing plain-text (NOT gzipped) FASTA, supplied by the CLI's `index`
 ///   subcommand. Used both as the input to read and as the PREFIX for all five outputs, which are
-///   created/truncated beside it. The caller must have write permission on the containing
-///   directory. The file is read fully into memory, so it must fit in RAM.
+///   created beside it. Any existing component is refused and left unchanged. The caller must
+///   have write permission on the containing directory. The file is read fully into memory, so it
+///   must fit in RAM.
 ///
 /// # Returns
 ///
@@ -349,7 +351,9 @@ pub fn build_index(fasta: &Path) -> Result<()> {
 ///
 /// - `fasta`: the reference to read.
 /// - `prefix`: the path the five output files are named after. Its directory must exist and be
-///   writable; nothing here creates it.
+///   writable; nothing here creates it. Temporary `.b4lock` markers on the ordinary and `.meth`
+///   prefixes serialize cooperating builders. Forced termination can leave those markers and
+///   partial components for explicit inspection and cleanup.
 pub fn build_index_with_prefix(fasta: &Path, prefix: &Path) -> Result<()> {
     build_index_parts(fasta, prefix, true, true)
 }
@@ -367,13 +371,18 @@ pub fn build_index_parts(
     unpacked: bool,
     fm_index: bool,
 ) -> Result<()> {
-    let contigs = read_fasta(fasta)?;
-    // Headers with no bases (`>a\n>b\n`) too: bwa-mem2 asserts `seq_len > 0`, and an index with
-    // `l_pac = 0` would make `mem` print `@SQ LN:0`.
-    if contigs.iter().all(|c| c.seq.is_empty()) {
-        return Err(Error::Other("empty FASTA".into()));
-    }
+    let mut reservation = IndexBuildReservation::acquire(prefix)?;
+    reservation.build_requested(fasta, unpacked, fm_index, || Ok(()))?;
+    reservation.finish()
+}
 
+fn build_index_parts_reserved(
+    fasta: &Path,
+    prefix: &Path,
+    unpacked: bool,
+    fm_index: bool,
+    before_write: impl FnOnce() -> std::io::Result<()>,
+) -> Result<()> {
     // 1. Encode the forward reference to 2-bit codes, randomizing N via lrand48, and collect the
     //    contig annotations and ambiguous-base holes (as bwa-mem2's add1 does).
     //
@@ -387,14 +396,19 @@ pub fn build_index_parts(
     // moment is the absolute forward (1L) position of the next base to be written. `anns` gets one
     // record per contig, `ambs` one per ambiguous RUN, both in ascending position order.
     let mut rng = Rand48::srand48(SEED as i64);
-    let mut forward: Vec<u8> = Vec::new();
+    // Reserved for the whole 2L array (step 4 grows `forward` into `bref` in place): a FASTA has
+    // at least one byte per base, so twice its size always fits, and the pages never touched cost
+    // no memory. One array instead of `forward` plus a copy keeps a freed genome-sized buffer from
+    // sitting under the suffix array's peak.
+    let mut forward: Vec<u8> = Vec::with_capacity(2 * std::fs::metadata(fasta)?.len() as usize);
     let mut anns: Vec<AnnRec> = Vec::new();
     let mut ambs: Vec<AmbRec> = Vec::new();
 
     // Loop invariant at the top of each contig iteration: `forward` holds the codes for every base
     // of every PRECEDING contig and nothing else; `ambs` holds every hole that ended before this
     // contig; `rng` has been advanced exactly once per ambiguous base seen so far.
-    for c in &contigs {
+    // One contig in memory at a time: the FASTA is never held whole.
+    for_each_contig(fasta, |c| {
         // `start` is this contig's first forward (1L) position, which becomes its `AnnRec::offset`.
         let start = forward.len();
         // Ambiguous RUNS seen so far in THIS contig (reset per contig, unlike `ambs`).
@@ -455,27 +469,20 @@ pub fn build_index_parts(
             len,
             n_ambs,
         });
+        Ok(())
+    })?;
+    // No contig, or headers with no bases (`>a\n>b\n`): bwa-mem2 asserts `seq_len > 0`, and an
+    // index with `l_pac = 0` would make `mem` print `@SQ LN:0`.
+    if forward.is_empty() {
+        return Err(Error::Other("empty FASTA".into()));
     }
 
     // `l_pac` is L: the total forward reference length in bases, the sum of all contig lengths.
     // `n_seqs` is the contig count. Both are header fields of `.ann` and `.amb`.
     let l_pac = forward.len() as i64;
     let n_seqs = anns.len() as i32;
-    // `contigs` is no longer needed (names/annotations are copied into `anns`); drop it before the
-    // memory-heavy suffix-array stage.
-    drop(contigs);
 
-    // A rebuild writes .pac/.ann/.amb long before the .bwt (the suffix array, the step that runs
-    // out of memory, sits between them). Drop the old .bwt first, so a build that dies there
-    // leaves no index rather than a new .pac beside an old .bwt that `mem` would happily load.
-    // The others are unlinked too, never truncated in place: a running `mem` has the old .pac
-    // mmapped, and truncating that inode would SIGBUS it. Unlinked, it keeps the old file.
-    for ext in ["bwt.2bit.64", "pac", "ann", "amb", "0123"] {
-        match std::fs::remove_file(sibling(prefix, ext)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-            _ => {}
-        }
-    }
+    before_write()?;
 
     // 2. Write .pac (2-bit packed forward reference).
     write_pac(&sibling(prefix, "pac"), &forward)?;
@@ -507,8 +514,8 @@ pub fn build_index_parts(
     // `bref[0..L)` is the forward strand, `bref[L..2L)` the reverse complement. Indices into it are
     // 2L-space POSITIONS, never suffix-array rows.
     let forward_len = forward.len();
-    let mut bref = vec![0u8; 2 * forward_len];
-    bref[..forward_len].copy_from_slice(&forward);
+    let mut bref = forward;
+    bref.resize(2 * forward_len, 0);
     // `fwd_half` aliases `bref[0..L)` (already filled, read-only from here), `rc_half` the empty
     // `bref[L..2L)` being written. Splitting is what lets the RC half be filled in parallel.
     let (fwd_half, rc_half) = bref.split_at_mut(forward_len);
@@ -518,14 +525,15 @@ pub fn build_index_parts(
         let code = fwd_half[forward_len - 1 - i];
         *dst = if code < 4 { 3 - code } else { code };
     });
-    // `forward` is now captured in bref; free it before the suffix array (~3 GB at genome scale).
-    drop(forward);
+    // `bref` grew from `forward` in place (step 4), so there is no second copy to free here.
     if unpacked {
-        std::fs::write(sibling(prefix, "0123"), &bref)?;
+        let path = sibling(prefix, "0123");
+        let mut out = create_output(&path)?;
+        out.write_all(&bref)?;
     }
 
     // 5. Build and write the FM-index (.bwt.2bit.64).
-    write_fm_index(&sibling(prefix, "bwt.2bit.64"), &bref)?;
+    write_fm_index(&sibling(prefix, "bwt.2bit.64"), bref)?;
 
     Ok(())
 }
@@ -542,19 +550,401 @@ pub fn build_index_parts(
 ///
 /// `<prefix>.<ext>`. This APPENDS rather than replacing any existing extension, so `ref.fa` becomes
 /// `ref.fa.pac`, not `ref.pac`. Operates on `OsString` bytes so non-UTF-8 paths survive intact.
-fn sibling(prefix: &Path, ext: &str) -> PathBuf {
+pub(crate) fn sibling(prefix: &Path, ext: &str) -> PathBuf {
     let mut s: OsString = prefix.as_os_str().to_owned();
     s.push(".");
     s.push(ext);
     PathBuf::from(s)
 }
 
+const INDEX_EXTENSIONS: [&str; 5] = ["pac", "ann", "amb", "0123", "bwt.2bit.64"];
+// Keep `.meth.<marker>` no longer than the longest existing index suffix (`.bwt.2bit.64`).
+// This preserves the basename limit on filesystems whose NAME_MAX is 255 bytes.
+const BUILD_MARKER_EXTENSION: &str = "b4lock";
+
+/// Exclusive, crash-visible reservation for one ordinary and methylation prefix pair.
+///
+/// A normal return, error, or unwind removes the marker. Forced termination can leave it behind,
+/// which deliberately makes the next build fail until the interrupted outputs are inspected.
+pub struct IndexBuildReservation {
+    requested: PathBuf,
+    prefix_is_utf8: bool,
+    base: PrefixReservation,
+    meth: PrefixReservation,
+    successor: Option<PrefixReservation>,
+    started: bool,
+}
+
+struct PrefixReservation {
+    prefix: PathBuf,
+    path: PathBuf,
+    file: Option<File>,
+    active: bool,
+}
+
+impl PrefixReservation {
+    fn acquire(prefix: PathBuf, allow_impossible_components: bool) -> Result<Self> {
+        let path = sibling(&prefix, BUILD_MARKER_EXTENSION);
+        let file = match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(Error::Other(format!(
+                    "index build marker exists: {}; {}",
+                    path.display(),
+                    marker_diagnosis(&prefix, &path)
+                )));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let mut reservation = Self {
+            prefix,
+            path,
+            file: Some(file),
+            active: true,
+        };
+        writeln!(
+            reservation.file.as_mut().unwrap(),
+            "pid={}",
+            std::process::id()
+        )?;
+        reservation.file.as_mut().unwrap().flush()?;
+
+        for ext in INDEX_EXTENSIONS {
+            let path = sibling(&reservation.prefix, ext);
+            if allow_impossible_components {
+                refuse_existing_output_allow_impossible(&path)?;
+            } else {
+                refuse_existing_output(&path)?;
+            }
+        }
+        Ok(reservation)
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        self.file.take();
+        std::fs::remove_file(&self.path)?;
+        self.active = false;
+        Ok(())
+    }
+}
+
+/// Explain a marker found at acquire time. Never removes anything: the marker records only a PID,
+/// so a build on another host sharing this filesystem is indistinguishable from a dead one here.
+fn marker_diagnosis(prefix: &Path, marker: &Path) -> String {
+    let pid = std::fs::read_to_string(marker)
+        .ok()
+        .and_then(|text| text.trim().strip_prefix("pid=")?.parse::<u32>().ok());
+    let leftovers: Vec<String> = INDEX_EXTENSIONS
+        .iter()
+        .map(|ext| sibling(prefix, ext))
+        .filter(|path| path.symlink_metadata().is_ok())
+        .map(|path| path.display().to_string())
+        .collect();
+    let leftovers = if leftovers.is_empty() {
+        String::new()
+    } else {
+        format!(" Files it may have left: {}.", leftovers.join(", "))
+    };
+    match pid.map(|pid| (pid, process_running(pid))) {
+        Some((pid, Some(false))) => format!(
+            "the build that created it (pid {pid}) is not running on this host, so it was \
+             interrupted, unless it ran on another host sharing this filesystem.{leftovers} \
+             Once no build is running, delete the marker and those files, then rebuild"
+        ),
+        Some((pid, _)) => format!(
+            "build pid {pid} may still be running, or a previous build was interrupted.\
+             {leftovers}"
+        ),
+        None => {
+            format!("another build may be running, or a previous build was interrupted.{leftovers}")
+        }
+    }
+}
+
+/// Whether `pid` names a live process on this host, or `None` where that cannot be told.
+fn process_running(pid: u32) -> Option<bool> {
+    #[cfg(unix)]
+    {
+        let pid = libc::pid_t::try_from(pid).ok().filter(|&pid| pid > 0)?;
+        // SAFETY: signal 0 performs only the existence and permission check; nothing is sent.
+        if unsafe { libc::kill(pid, 0) } == 0 {
+            return Some(true);
+        }
+        // EPERM: the process exists but belongs to someone else.
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::ESRCH) => Some(false),
+            Some(libc::EPERM) => Some(true),
+            _ => None,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        // shortcut: no liveness check on Windows; the message stays the generic one there.
+        let _ = pid;
+        None
+    }
+}
+
+impl Drop for PrefixReservation {
+    fn drop(&mut self) {
+        self.file.take();
+        if self.active {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+impl IndexBuildReservation {
+    /// Atomically reserve both sides of the semantic `<prefix>` and `<prefix>.meth` pair.
+    ///
+    /// A requested prefix ending in `.meth` is treated as the seed side and reserves its parent
+    /// first. Every caller therefore takes the pair in the same order, and neither an ordinary CLI
+    /// invocation nor a direct library builder can assemble the two sides independently.
+    pub fn acquire(prefix: &Path) -> Result<Self> {
+        // Preserve the caller's final dot or other lexical components because loaders
+        // append suffixes to that same spelling.
+        let requested = absolute_prefix(prefix)?;
+        let (base_prefix, meth_prefix) =
+            semantic_prefixes(&requested, directory_matches_seed_suffix)?;
+        let seed_requested = requested == meth_prefix;
+        let base = PrefixReservation::acquire(base_prefix, seed_requested)?;
+        let meth = PrefixReservation::acquire(meth_prefix, !seed_requested)?;
+        // A seed spelling can itself be interpreted as a historical base by `mem --meth`.
+        // Reserving its child prevents adjacent `.meth` pairs from being populated by
+        // independent builds in either order. All builders acquire parent before child.
+        let successor = if seed_requested {
+            Some(PrefixReservation::acquire(
+                sibling(&requested, "meth"),
+                true,
+            )?)
+        } else {
+            None
+        };
+        // Check the converted FASTA name that the parent actually uses. An uppercase legacy
+        // base also has its own converted FASTA, checked before its methylation build starts.
+        let converted = sibling(&sibling(&base.prefix, "meth"), "fa");
+        refuse_existing_output(&converted)?;
+        Ok(Self {
+            requested,
+            prefix_is_utf8: prefix.to_str().is_some(),
+            base,
+            meth,
+            successor,
+            started: false,
+        })
+    }
+
+    /// The absolute spelling of the prefix passed to [`Self::acquire`].
+    pub fn requested_prefix(&self) -> &Path {
+        &self.requested
+    }
+
+    /// Build at the requested prefix while its related reservations remain held.
+    pub fn build_requested(
+        &mut self,
+        fasta: &Path,
+        unpacked: bool,
+        fm_index: bool,
+        before_write: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<()> {
+        self.start_once()?;
+        build_index_parts_reserved(fasta, &self.requested, unpacked, fm_index, before_write)
+    }
+
+    fn start_once(&mut self) -> Result<()> {
+        if self.started {
+            return Err(Error::Other("index reservation already used".into()));
+        }
+        self.started = true;
+        Ok(())
+    }
+
+    /// Build the ordinary and converted seed components from one original FASTA.
+    /// ALT metadata belongs to the original reference, never to the converted seed.
+    pub fn build_methylation(
+        &mut self,
+        fasta: &Path,
+        meth_only: bool,
+        keep_meth_fasta: bool,
+        before_write: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<()> {
+        if !self.prefix_is_utf8 {
+            return Err(Error::Other(
+                "methylation output prefix is not valid UTF-8".into(),
+            ));
+        }
+        let requested = self.requested.as_os_str().as_encoded_bytes();
+        if requested.ends_with(b".meth") {
+            return Err(Error::Other(
+                "methylation requires the base index prefix".into(),
+            ));
+        }
+        self.start_once()?;
+        // A methylation build writes both namespaces. Check every seed name before
+        // publishing the base, even when the ordinary-only preflight skipped a name
+        // that this filesystem cannot represent.
+        let seed = self.successor.as_ref().unwrap_or(&self.meth);
+        for ext in INDEX_EXTENSIONS {
+            refuse_existing_output(&sibling(&seed.prefix, ext))?;
+        }
+        let meth_fasta = sibling(&seed.prefix, "fa");
+        refuse_existing_output(&meth_fasta)?;
+        build_index_parts_reserved(fasta, &self.requested, false, !meth_only, before_write)?;
+        write_meth_fasta(fasta, &meth_fasta)?;
+        build_index_parts_reserved(&meth_fasta, &seed.prefix, false, true, || Ok(()))?;
+        if !keep_meth_fasta {
+            std::fs::remove_file(meth_fasta)?;
+        }
+        Ok(())
+    }
+
+    /// Release both reservations after every related artifact has been published successfully.
+    pub fn finish(mut self) -> Result<()> {
+        let successor = match self.successor.as_mut() {
+            Some(reservation) => reservation.finish(),
+            None => Ok(()),
+        };
+        let meth = self.meth.finish();
+        let base = self.base.finish();
+        successor?;
+        meth?;
+        base
+    }
+}
+
+fn semantic_prefixes(
+    requested: &Path,
+    matches_seed_suffix: impl FnOnce(&Path, &std::ffi::OsStr) -> Result<bool>,
+) -> Result<(PathBuf, PathBuf)> {
+    let bytes = requested.as_os_str().as_encoded_bytes();
+    if let Some(split) = bytes.iter().rposition(|&byte| byte == b'.') {
+        let suffix = &bytes[split + 1..];
+        let in_basename = !suffix
+            .iter()
+            .any(|&byte| byte == b'/' || (cfg!(windows) && byte == b'\\'));
+        if in_basename && (suffix.eq_ignore_ascii_case(b"meth") || !suffix.is_ascii()) {
+            // SAFETY: the suffix starts immediately after a nonempty ASCII substring.
+            let spelling = unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(suffix) };
+            if suffix == b"meth" || matches_seed_suffix(requested, spelling)? {
+                // SAFETY: the base ends immediately before a nonempty ASCII substring.
+                let base =
+                    unsafe { OsString::from_encoded_bytes_unchecked(bytes[..split].to_vec()) };
+                return Ok((PathBuf::from(base), requested.to_owned()));
+            }
+        }
+    }
+    Ok((requested.to_owned(), sibling(requested, "meth")))
+}
+
+fn directory_matches_seed_suffix(prefix: &Path, spelling: &std::ffi::OsStr) -> Result<bool> {
+    let output = sibling(prefix, BUILD_MARKER_EXTENSION);
+    let directory = output.parent().unwrap_or(Path::new("."));
+    // Let this directory compare the exact suffix spellings. Some filesystems ignore Unicode
+    // formatting characters as well as case. Keep the random stem shorter than an index suffix.
+    let probe = tempfile::Builder::new()
+        .prefix(".b4-")
+        .suffix(".meth")
+        .tempfile_in(directory)?;
+    let matches = probe.path().with_extension(spelling).try_exists();
+    probe.close()?;
+    Ok(matches?)
+}
+
+fn absolute_prefix(prefix: &Path) -> Result<PathBuf> {
+    if prefix.is_absolute() {
+        return Ok(prefix.to_owned());
+    }
+    // On Windows, `C:name` is relative to that drive's current directory. Resolve a name after
+    // appending a real component suffix, then remove only that suffix. This preserves lexical
+    // terminal dots, spaces, and a bare drive prefix exactly as the loader's suffixed names do.
+    #[cfg(windows)]
+    if matches!(
+        prefix.components().next(),
+        Some(std::path::Component::Prefix(_))
+    ) {
+        let marker = std::path::absolute(sibling(prefix, BUILD_MARKER_EXTENSION))?;
+        let bytes = marker.as_os_str().as_encoded_bytes();
+        let suffix = b".b4lock";
+        let split = bytes
+            .len()
+            .checked_sub(suffix.len())
+            .filter(|&split| bytes[split..] == *suffix)
+            .ok_or_else(|| Error::Other("resolved build marker lost its suffix".into()))?;
+        // SAFETY: `split` removes the exact nonempty ASCII suffix appended by `sibling`, so it
+        // lies on an encoding boundary in bytes returned by this `OsStr`.
+        let anchored = unsafe { OsString::from_encoded_bytes_unchecked(bytes[..split].to_vec()) };
+        return Ok(PathBuf::from(anchored));
+    }
+    Ok(std::env::current_dir()?.join(prefix))
+}
+
+fn refuse_existing_output_allow_impossible(path: &Path) -> Result<()> {
+    match refuse_existing_output(path) {
+        #[cfg(unix)]
+        Err(Error::Io(error)) if error.raw_os_error() == Some(libc::ENAMETOOLONG) => Ok(()),
+        #[cfg(windows)]
+        Err(Error::Io(error))
+            if error.raw_os_error() == Some(123)
+                && path
+                    .file_name()
+                    .is_some_and(|name| windows_name_units(name) > 255) =>
+        {
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+#[cfg(windows)]
+fn windows_name_units(name: &std::ffi::OsStr) -> usize {
+    use std::os::windows::ffi::OsStrExt;
+    name.encode_wide().count()
+}
+
+fn refuse_existing_output(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Err(Error::Other(format!(
+            "output exists: {}; build under a fresh prefix, or remove verified \
+             incomplete artifacts while no readers are using them",
+            path.display()
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Create a new index component without truncating a path that appeared after the preflight.
+fn create_output(path: &Path) -> Result<File> {
+    Ok(OpenOptions::new().write(true).create_new(true).open(path)?)
+}
+
+/// `index --meth`'s seed FASTA (`meth_index_build` in fg-labs/bwa-mem3 0.16, MIT): every contig
+/// of `fasta` twice, `r<name>` with G->A then `f<name>` with C->T, uppercased first, 100 bases a
+/// line. Its index (`<ref>.meth.*`) is what `mem --meth` seeds on.
+pub fn write_meth_fasta(fasta: &Path, out: &Path) -> Result<()> {
+    let mut w = std::io::BufWriter::new(create_output(out)?);
+    // One contig at a time, so the genome is never held whole just before the `--meth` index.
+    let mut bases = 0usize;
+    for_each_contig(fasta, |c| {
+        bases += c.seq.len();
+        bwa_core::meth::write_converted(&mut w, 'r', &c.name, &c.seq, b'G', b'A')?;
+        bwa_core::meth::write_converted(&mut w, 'f', &c.name, &c.seq, b'C', b'T')?;
+        Ok(())
+    })?;
+    // No contig, or headers with no bases: refused as `build_index` refuses them.
+    if bases == 0 {
+        return Err(Error::Other("empty FASTA".into()));
+    }
+    std::io::Write::flush(&mut w)?;
+    Ok(())
+}
+
 /// Minimal plain-text FASTA reader (name, comment, concatenated sequence).
 ///
 /// # Parameters
 ///
-/// * `path`: the FASTA to read. Must be plain text (no gzip/bgzf support here) and must fit in
-///   memory: the whole file is slurped, then borrowed line by line.
+/// * `path`: the FASTA to read. Must be plain text (no gzip/bgzf support here) and every
+///   contig is kept, so the whole genome is in memory (see [`for_each_contig`] to stream).
 ///
 /// # Returns
 ///
@@ -563,65 +953,64 @@ fn sibling(prefix: &Path, ext: &str) -> PathBuf {
 /// `contigs.last_mut()` to append to). An empty or headerless file yields an empty vector, which
 /// [`build_index`] rejects. Records with a header but no sequence lines are kept with `seq` empty
 /// (rejected too when every record is).
-/// `index --meth`'s seed FASTA (`meth_index_build` in fg-labs/bwa-mem3 0.16, MIT): every contig
-/// of `fasta` twice, `r<name>` with G->A then `f<name>` with C->T, uppercased first, 100 bases a
-/// line. Its index (`<ref>.meth.*`) is what `mem --meth` seeds on.
-pub fn write_meth_fasta(fasta: &Path, out: &Path) -> Result<()> {
-    let contigs = read_fasta(fasta)?;
-    // Headers with no bases (`>a\n>b\n`) too: bwa-mem2 asserts `seq_len > 0`, and an index with
-    // `l_pac = 0` would make `mem` print `@SQ LN:0`.
-    if contigs.iter().all(|c| c.seq.is_empty()) {
-        return Err(Error::Other("empty FASTA".into()));
-    }
-    let mut w = std::io::BufWriter::new(std::fs::File::create(out)?);
-    for c in &contigs {
-        bwa_core::meth::write_converted(&mut w, 'r', &c.name, &c.seq, b'G', b'A')?;
-        bwa_core::meth::write_converted(&mut w, 'f', &c.name, &c.seq, b'C', b'T')?;
-    }
-    std::io::Write::flush(&mut w)?;
-    Ok(())
+#[cfg(test)]
+fn read_fasta(path: &Path) -> Result<Vec<FastaContig>> {
+    let mut contigs = Vec::new();
+    for_each_contig(path, |c| {
+        contigs.push(c);
+        Ok(())
+    })?;
+    Ok(contigs)
 }
 
-fn read_fasta(path: &Path) -> Result<Vec<FastaContig>> {
-    let text = std::fs::read(path)?;
-    let mut contigs: Vec<FastaContig> = Vec::new();
-    for line in text.split(|&b| b == b'\n') {
+/// [`read_fasta`] one contig at a time: `f` gets each contig as soon as its last line is read, and
+/// only that contig is in memory. Returns the contig count. Same parsing, same errors.
+fn for_each_contig(path: &Path, mut f: impl FnMut(FastaContig) -> Result<()>) -> Result<usize> {
+    use std::io::BufRead;
+    let mut input = std::io::BufReader::with_capacity(1 << 20, File::open(path)?);
+    let mut cur: Option<FastaContig> = None;
+    let mut n = 0;
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        if input.read_until(b'\n', &mut buf)? == 0 {
+            break;
+        }
+        let line = buf.strip_suffix(b"\n").unwrap_or(&buf);
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         if let Some(header) = line.strip_prefix(b">") {
-            // `header` is the line minus the leading `>`. Split at the FIRST space or tab: name
-            // before it, comment after it (comments may contain further spaces, names may not).
             let (name, comment) = match header.iter().position(|&b| b == b' ' || b == b'\t') {
                 Some(i) => (&header[..i], header[i + 1..].to_vec()),
                 None => (header, Vec::new()),
             };
-            // The name goes to `@SQ SN:` and every RNAME, which are text throughout this tool.
             let name = String::from_utf8(name.to_vec()).map_err(|_| {
                 Error::IndexFormat(format!(
                     "contig name is not UTF-8: {}",
                     String::from_utf8_lossy(name)
                 ))
             })?;
-            contigs.push(FastaContig {
+            if let Some(done) = cur.replace(FastaContig {
                 name,
                 comment,
                 seq: Vec::new(),
-            });
-        } else if let Some(cur) = contigs.last_mut() {
-            // Not DNA, and nothing to match: the C indexes its table with a signed `char`
-            // (`bntseq.cpp:265`), so such a byte reads outside it.
+            }) {
+                f(done)?;
+            }
+            n += 1;
+        } else if let Some(cur) = cur.as_mut() {
             if !line.is_ascii() {
                 return Err(Error::IndexFormat(format!(
                     "non-ASCII byte in the sequence of contig {}",
                     cur.name
                 )));
             }
-            // Kept byte for byte, spaces and tabs included: kseq only drops the newline and a
-            // trailing `\r` (stripped above), so bwa-mem2 indexes any other whitespace byte as an
-            // ambiguous base. Measured: `ACGT ACGT` is 9 bases there, and must be here too.
             cur.seq.extend_from_slice(line);
         }
     }
-    Ok(contigs)
+    if let Some(done) = cur {
+        f(done)?;
+    }
+    Ok(n)
 }
 
 /// `.pac`: 2-bit packed FORWARD reference (first base in the high bits of each byte); the file is
@@ -655,7 +1044,7 @@ fn read_fasta(path: &Path) -> Result<Vec<FastaContig>> {
 ///
 /// # Parameters
 ///
-/// * `path`: the `.pac` output path from [`sibling`]. Created, truncated if it exists.
+/// * `path`: the `.pac` output path from [`sibling`]. It must not already exist.
 /// * `forward`: the FORWARD reference only, one base code per byte, each in `0..=3`. Length is `L`.
 ///   Index `i` is a forward (1L) reference POSITION. Passing the 2L array here would produce a
 ///   `.pac` twice the correct size (that is plain bwa-0.7's layout, not bwa-mem2's).
@@ -673,7 +1062,7 @@ fn write_pac(path: &Path, forward: &[u8]) -> Result<()> {
     // partial byte when `L` is not a multiple of 4. Mirrors the C's
     // `(l_pac>>2) + ((l_pac&3) == 0 ? 0 : 1)` (`bntseq.cpp:344`).
     let payload_bytes = (n_bases >> 2) + usize::from(!n_bases.is_multiple_of(4));
-    let mut out = BufWriter::new(File::create(path)?);
+    let mut out = BufWriter::new(create_output(path)?);
     out.write_all(&pac[..payload_bytes])?;
     // The C's comment: "the following codes make the pac file size always (l_pac/4+1+1)". When `L`
     // is a multiple of 4 there is no partial byte, so an explicit zero byte is emitted to keep the
@@ -720,7 +1109,7 @@ fn write_pac(path: &Path, forward: &[u8]) -> Result<()> {
 ///   only to mirror the C's signature, and a mismatch would make the file unparseable.
 /// * `anns`: one record per contig, in reference order (the order that defines the offsets).
 fn write_ann(path: &Path, l_pac: i64, n_seqs: i32, anns: &[AnnRec]) -> Result<()> {
-    let mut w = BufWriter::new(File::create(path)?);
+    let mut w = BufWriter::new(create_output(path)?);
     writeln!(w, "{l_pac} {n_seqs} {SEED}")?;
     for a in anns {
         // gi is always 0; anno is always non-empty ("(null)" when absent) so it is always printed.
@@ -759,13 +1148,36 @@ fn write_ann(path: &Path, l_pac: i64, n_seqs: i32, anns: &[AnnRec]) -> Result<()
 ///   LENGTH is header field 3 (`n_holes`), so this is not the place `.ann`'s per-contig `n_ambs`
 ///   comes from. May be empty for an N-free reference, giving a header-only file.
 fn write_amb(path: &Path, l_pac: i64, n_seqs: i32, ambs: &[AmbRec]) -> Result<()> {
-    let mut w = BufWriter::new(File::create(path)?);
+    let mut w = BufWriter::new(create_output(path)?);
     writeln!(w, "{} {} {}", l_pac, n_seqs, ambs.len())?;
     for a in ambs {
         writeln!(w, "{} {} {}", a.offset, a.len, a.amb)?;
     }
     w.flush()?;
     Ok(())
+}
+
+/// `i64` words per checkpoint block in `.bwt.2bit.64`: 4 counts, then 4 one-hot masks.
+#[cfg(not(feature = "capsa"))]
+const CP_WORDS: usize = 8;
+
+/// What [`write_fm_index`] serializes, in the space the suffix array occupied.
+#[cfg(not(feature = "capsa"))]
+struct FmParts {
+    /// `buf[..nb]`: the BWT, row `i` in byte `i % 8` (little-endian) of `buf[i / 8]`. `buf[nb..]`
+    /// is free room, at least [`CP_WORDS`] words per checkpoint block, which the checkpoints reuse.
+    buf: Vec<i64>,
+    nb: usize,
+    sentinel_index: i64,
+    /// `sa[8k]` as the file stores it: `nb` bytes of bits 32..40 (`sa_ms_byte`), then `nb`
+    /// little-endian `u32`s of the low 32 bits (`sa_ls_word`), `5 nb` bytes in all.
+    samples: Vec<u8>,
+}
+
+/// Row `i`'s BWT symbol in [`FmParts::buf`]'s packed words.
+#[cfg(not(feature = "capsa"))]
+fn bwt_at(packed: &[i64], i: usize) -> u8 {
+    (packed[i / SA_SAMPLE_STRIDE] >> (8 * (i % SA_SAMPLE_STRIDE))) as u8
 }
 
 /// The BWT, the sentinel row and the sampled suffix array: everything downstream needs from the
@@ -796,120 +1208,117 @@ fn write_amb(path: &Path, l_pac: i64, n_seqs: i32, ambs: &[AmbRec]) -> Result<()
 ///
 /// # Returns
 ///
-/// `(bwt, sentinel_index, sa_ls_word, sa_ms_byte)`. Errors only on the `capsa` path, which does file I/O.
+/// The three outputs packed as a [`FmParts`]. Errors only on the `capsa` path, which does file
+/// I/O.
 ///
 /// # Panics
 ///
 /// If `bref` is empty (there is then no row 0 predecessor), or if the suffix array contains no
 /// row with `sa[i] == 0`, which would mean the constructor is broken.
 #[cfg(not(feature = "capsa"))]
-#[allow(clippy::type_complexity)]
-fn build_bwt_and_samples(
-    bref: &[u8],
-    n: usize,
-    sa_count: usize,
-) -> Result<(Vec<u8>, i64, Vec<u32>, Vec<u8>)> {
+fn build_bwt_and_samples(bref: Vec<u8>, n: usize, sa_count: usize) -> Result<FmParts> {
     // Length N = 2L+1, sa[0] = 2L. Default: in-tree memory-efficient SA-IS. With `--features
     // libsais` the same array is produced by libsais-rs instead (faster build; a suffix array is
     // UNIQUE so the result is byte-identical, gated by scripts/index_diff.sh).
     #[cfg(all(not(feature = "libsais"), not(feature = "libsais-c")))]
-    let sa = suffix_array_inplace(bref);
+    let mut sa = suffix_array_inplace(&bref);
     #[cfg(any(feature = "libsais", feature = "libsais-c"))]
-    let sa = suffix_array_libsais(bref);
+    let mut sa = suffix_array_libsais(&bref);
     debug_assert_eq!(sa.len(), n, "suffix array must have N = 2L + 1 rows");
 
-    // Each entry is independent of every other, so fill in parallel. The initial `DUMMY_CHAR` (6,
-    // `FMI_search.h:44`) is overwritten for all `n` rows; it documents the padding the checkpoint
-    // loop applies to rows past the end.
-    let mut bwt = vec![DUMMY_CHAR; n];
-    bwt.par_iter_mut()
-        .zip(sa.par_iter())
-        .for_each(|(bwt_symbol, &sa_value)| {
-            *bwt_symbol = if sa_value == 0 {
-                SENTINEL_CODE
-            } else {
-                bref[(sa_value - 1) as usize]
-            };
-        });
-    // `position_any` is safe despite its unordered name because exactly one element satisfies this.
+    // Everything below happens INSIDE `sa`'s 8n bytes, so the build peaks at the suffix array plus
+    // `bref` (9n) instead of also holding a separate BWT and sample array beside them (11n, 136 GB
+    // for a GRCh38 `--meth` index). `position_any` is safe despite its name: exactly one row is 0.
     let sentinel_index = sa
         .par_iter()
         .position_any(|&sa_value| sa_value == 0)
         .expect("suffix array must contain the sentinel (0)") as i64;
-    // Split straight into the 5-byte on-disk form while `sa` is alive: an i64 copy here was 3 bytes
-    // a sample (2.3 GB on GRCh38) more at the build's peak.
-    let (sa_ls_word, sa_ms_byte): (Vec<u32>, Vec<u8>) = (0..sa_count)
-        .into_par_iter()
-        .map(|k| split_sa_sample(sa[k * SA_SAMPLE_STRIDE]))
-        .unzip();
-    Ok((bwt, sentinel_index, sa_ls_word, sa_ms_byte))
-}
-
-/// Streaming (`--features capsa`) counterpart of [`build_bwt_and_samples`]: the same three outputs,
-/// filled from CaPS-SA's external-memory emit callback so the `8 * N`-byte suffix array is never
-/// resident. Only `bwt` (1 byte per row) and the samples (`N / 8` entries) stay in RAM.
-///
-/// `build_ext_mem` emits the suffix array of `bref` in rank order and WITHOUT a sentinel, i.e. the
-/// `k`-th call carries our `sa[k + 1]`. Our row 0 is the empty suffix (`sa[0] = 2L`), which the
-/// callback never sees, so it is filled before the walk starts.
-#[cfg(feature = "capsa")]
-#[allow(clippy::type_complexity)]
-fn build_bwt_and_samples(
-    bref: &[u8],
-    n: usize,
-    sa_count: usize,
-) -> Result<(Vec<u8>, i64, Vec<u32>, Vec<u8>)> {
-    let two_l = bref.len();
-    assert!(two_l > 0, "reference must be non-empty");
-    debug_assert_eq!(n, two_l + 1);
-
-    let mut bwt = vec![DUMMY_CHAR; n];
-    let mut sa_ls_word = vec![0u32; sa_count];
-    let mut sa_ms_byte = vec![0u8; sa_count];
-    // Row 0 is the empty suffix: `sa[0] = 2L != 0`, so it is NOT the sentinel row, and its
-    // preceding character is the last base of the 2L reference.
-    bwt[0] = bref[two_l - 1];
-    (sa_ls_word[0], sa_ms_byte[0]) = split_sa_sample(two_l as i64);
-
-    // `-1` means "not seen yet"; the assert below turns a constructor that never emits row 0 into a
-    // build failure rather than a silently wrong index.
-    let mut sentinel_index: i64 = -1;
-    // Next row to fill. Invariant at each callback entry: rows `0..row` of `bwt` are final, and
-    // every sample index `< row / 8` is final.
-    let mut row = 1usize;
-    let opts = caps_sa::ExtMemOpts::default();
-    caps_sa::build_ext_mem(bref, &opts, |pos| {
-        // `sa_value` is a 2L-space POSITION, our `sa[row]`.
-        let sa_value = pos as i64;
-        bwt[row] = if sa_value == 0 {
-            sentinel_index = row as i64;
+    // Pass 1, row by row: the row's BWT symbol in the low 3 bits, and for a sampled row its SA
+    // value above them (values are < 2^60). The textbook transform: row `i` ends with the base
+    // PRECEDING suffix `sa[i]`; the empty suffix has none. Mirrors `FMI_search.cpp:170-199`.
+    sa.par_iter_mut().enumerate().for_each(|(row, e)| {
+        let sa_value = *e;
+        let symbol = if sa_value == 0 {
             SENTINEL_CODE
         } else {
             bref[(sa_value - 1) as usize]
         };
-        if row.is_multiple_of(SA_SAMPLE_STRIDE) {
-            (
-                sa_ls_word[row / SA_SAMPLE_STRIDE],
-                sa_ms_byte[row / SA_SAMPLE_STRIDE],
-            ) = split_sa_sample(sa_value);
-        }
-        row += 1;
-        Ok(())
-    })?;
-
-    assert_eq!(row, n, "CaPS-SA emitted {} rows, expected {}", row, n);
-    assert!(
-        sentinel_index >= 0,
-        "suffix array must contain the sentinel (0)"
-    );
-    Ok((bwt, sentinel_index, sa_ls_word, sa_ms_byte))
+        let sample = if row.is_multiple_of(SA_SAMPLE_STRIDE) {
+            sa_value << 3
+        } else {
+            0
+        };
+        *e = i64::from(symbol) | sample;
+    });
+    // `bref` is spent: its buffer takes the samples, so they add nothing to the peak.
+    pack_rows(sa, bref, n, sa_count, sentinel_index)
 }
 
-/// A sampled SA value (a 2L-space POSITION) as the format's low u32 and high byte (`int8_t` in the
-/// C; bit 39 is never set at genome scale).
-fn split_sa_sample(v: i64) -> (u32, u8) {
-    let v = v as u64;
-    ((v & 0xFFFF_FFFF) as u32, ((v >> 32) & 0xFF) as u8)
+/// Pass 2 of [`build_bwt_and_samples`]: element `j` of `rows` (pass 1's per-row words) becomes the
+/// 8 BWT symbols of rows `8j..8j+8`, little-endian, and the sample of row `8j` moves to the sample
+/// arrays. Element `j` is written only after elements `8j..8j+8` are read, and in a round over
+/// `j in lo..hi` with `hi <= 8 lo` every read is at an index `>= 8 lo >= hi`: `split_at_mut(8 lo)`
+/// hands the writes and the reads disjoint borrows, so each round runs in parallel.
+#[cfg(not(feature = "capsa"))]
+fn pack_rows(
+    mut rows: Vec<i64>,
+    mut samples: Vec<u8>,
+    n: usize,
+    sa_count: usize,
+    sentinel_index: i64,
+) -> Result<FmParts> {
+    let nb = n.div_ceil(SA_SAMPLE_STRIDE);
+    debug_assert_eq!(
+        nb, sa_count,
+        "n = 2L + 1 is odd, so every block has a sampled row"
+    );
+    samples.resize(5 * nb, 0);
+    let (sa_ms_byte, sa_ls_word) = samples.split_at_mut(nb);
+    let pack = |src: &[i64], dst: &mut i64, ls: &mut [u8], ms: &mut u8| {
+        let mut symbols = [DUMMY_CHAR; SA_SAMPLE_STRIDE];
+        for (s, &w) in symbols.iter_mut().zip(src) {
+            *s = (w & 7) as u8;
+        }
+        let sample = (src[0] >> 3) as u64;
+        ls.copy_from_slice(&((sample & 0xFFFF_FFFF) as u32).to_le_bytes());
+        *ms = ((sample >> 32) & 0xFF) as u8;
+        *dst = i64::from_le_bytes(symbols);
+    };
+    // Element 0 reads its own slot, so it goes through a copy.
+    let first: Vec<i64> = rows[..n.min(SA_SAMPLE_STRIDE)].to_vec();
+    pack(
+        &first,
+        &mut rows[0],
+        &mut sa_ls_word[..4],
+        &mut sa_ms_byte[0],
+    );
+    let mut lo = 1;
+    while lo < nb {
+        let hi = (lo * SA_SAMPLE_STRIDE).min(nb);
+        let (dst, src) = rows.split_at_mut(lo * SA_SAMPLE_STRIDE);
+        dst[lo..hi]
+            .par_iter_mut()
+            .zip(sa_ls_word[4 * lo..4 * hi].par_chunks_mut(4))
+            .zip(&mut sa_ms_byte[lo..hi])
+            .enumerate()
+            .for_each(|(t, ((d, ls), ms))| {
+                let at = (lo + t) * SA_SAMPLE_STRIDE - lo * SA_SAMPLE_STRIDE;
+                let end = ((lo + t + 1) * SA_SAMPLE_STRIDE).min(n) - lo * SA_SAMPLE_STRIDE;
+                pack(&src[at..end], d, ls, ms);
+            });
+        lo = hi;
+    }
+    // The checkpoints go after the BWT words; tiny references can lack the room.
+    let need = nb + CP_WORDS * ((n >> 6) + 1);
+    if rows.len() < need {
+        rows.resize(need, 0);
+    }
+    Ok(FmParts {
+        buf: rows,
+        nb,
+        sentinel_index,
+        samples,
+    })
 }
 
 /// `.bwt.2bit.64`: `[ref_seq_len:i64 | count[5]:i64 | CP_OCC[] | sa_ms_byte[]:i8 | sa_ls_word[]:u32
@@ -996,7 +1405,7 @@ fn split_sa_sample(v: i64) -> (u32, u8) {
 ///   in `0..=3`, length exactly `2 * l_pac` and even. Indices into it are 2L-space POSITIONS. A
 ///   code >= 4 here would be counted into no histogram bucket and would silently desynchronize
 ///   `count[]` from the BWT.
-fn write_fm_index(path: &Path, bref: &[u8]) -> Result<()> {
+fn write_fm_index(path: &Path, bref: Vec<u8>) -> Result<()> {
     // ---- Step A: suffix array ----------------------------------------------------------------
     // `two_l` = 2L, the number of real bases (no sentinel). `sa` maps ROW -> 2L-space POSITION:
     // `sa[row]` is where the suffix ranked `row`-th starts. `n` = N = 2L+1 is the ROW count, one
@@ -1044,7 +1453,20 @@ fn write_fm_index(path: &Path, bref: &[u8]) -> Result<()> {
         two_l as i64,
     ];
 
-    // ---- Step C: the BWT, the sentinel row, and the sampled SA (streaming-capable) -------------
+    write_fm_body(path, bref, n, sa_count, count)
+}
+
+/// Steps C-F of [`write_fm_index`] for the array backends: the suffix array is built whole, then
+/// reused in place for the BWT, checkpoints and samples before the file is written.
+#[cfg(not(feature = "capsa"))]
+fn write_fm_body(
+    path: &Path,
+    bref: Vec<u8>,
+    n: usize,
+    sa_count: usize,
+    count: [i64; 5],
+) -> Result<()> {
+    // ---- Step C: the BWT, the sentinel row, and the sampled SA -------------------------------
     // These three are the ONLY consumers of the suffix array. `build_bwt_and_samples` produces all of
     // them: the BWT (`bwt[i] = 4 (sentinel) if sa[i]==0 else bref[sa[i]-1]`; the textbook transform,
     // where row `i` ends with the character PRECEDING suffix `sa[i]` and `sa[i]==0` has no predecessor,
@@ -1055,7 +1477,12 @@ fn write_fm_index(path: &Path, bref: &[u8]) -> Result<()> {
     // byte/row). Both backends produce byte-identical output (a suffix array is UNIQUE). `bwt` is
     // indexed by ROW (length N); out-of-range tail rows keep `DUMMY_CHAR` (6), the C's aligned-buffer
     // padding, which the checkpoint loop below substitutes for rows past the end.
-    let (bwt, sentinel_index, sa_ls_word, sa_ms_byte) = build_bwt_and_samples(bref, n, sa_count)?;
+    let FmParts {
+        mut buf,
+        nb,
+        sentinel_index,
+        samples,
+    } = build_bwt_and_samples(bref, n, sa_count)?;
 
     // CP_OCC checkpoints, one per 64-base block. `one_hot[block_index]` is independent per block; `cp_count[block_index]`
     // is the running base-count prefix over prior blocks. Compute both per block in parallel, then a
@@ -1076,13 +1503,14 @@ fn write_fm_index(path: &Path, bref: &[u8]) -> Result<()> {
     // `cp_count[b][c]` starts as the count of base `c` WITHIN block `b` and is rewritten below into
     // the prefix count before block `b`. `one_hot[b][c]` is the block's 64-row bitmap for base `c`.
     let n_blocks = (n >> 6) + 1;
-    let mut cp_count = vec![[0i64; 4]; n_blocks];
-    let mut one_hot = vec![[0u64; 4]; n_blocks];
-    cp_count
-        .par_iter_mut()
-        .zip(one_hot.par_iter_mut())
+    // Each block's record lands in the room `buf` keeps after the BWT words: 4 counts, 4 masks.
+    let (bwt, cp) = buf.split_at_mut(nb);
+    let cp = &mut cp[..CP_WORDS * n_blocks];
+    cp.par_chunks_mut(CP_WORDS)
         .enumerate()
-        .for_each(|(block_index, (block_count, block_one_hot))| {
+        .for_each(|(block_index, slot)| {
+            let mut block_count = [0i64; 4];
+            let mut block_one_hot = [0u64; 4];
             // `block_first_row` is this block's first BWT ROW. Loop invariant at the top of
             // iteration `j`: the four words hold rows `block_first_row .. block_first_row + j`
             // left-aligned at bit 63, and `block_count` counts those same rows.
@@ -1092,7 +1520,11 @@ fn write_fm_index(path: &Path, bref: &[u8]) -> Result<()> {
                 let idx = block_first_row + j;
                 // Past the end of the BWT, feed `DUMMY_CHAR` (6) so those bit positions stay 0 in
                 // all four words, exactly as the C reads its 6-padded aligned buffer.
-                let c = if idx < n { bwt[idx] } else { DUMMY_CHAR };
+                let c = if idx < n {
+                    bwt_at(bwt, idx)
+                } else {
+                    DUMMY_CHAR
+                };
                 // Shift ALL FOUR words every row, then set the one bit for this row's base. Shifting
                 // first is what makes row `j` land at bit `63 - j` (MSB-first), the convention
                 // `get_occ`'s mask table and `get_sa`'s `63 - (sp & 63)` both depend on. The
@@ -1108,16 +1540,20 @@ fn write_fm_index(path: &Path, bref: &[u8]) -> Result<()> {
                     block_count[c as usize] += 1;
                 }
             }
+            slot[..4].copy_from_slice(&block_count);
+            for (w, m) in slot[4..].iter_mut().zip(block_one_hot) {
+                *w = m as i64;
+            }
         });
     // Sequential prefix sum over blocks (n/64 iterations): cp_count[block_index] becomes the count of each
     // base in bwt[0..bi*64), matching the original running-total semantics.
     // `running[c]` is the invariant: at the top of iteration `b` it holds the number of `c`s in
     // `bwt[0 .. b*64)`, which is exactly the value block `b` must store.
     let mut running = [0i64; 4];
-    for block_count in cp_count.iter_mut() {
+    for slot in cp.chunks_mut(CP_WORDS) {
         // Save this block's OWN counts before overwriting the slot with the prefix.
-        let block = *block_count;
-        *block_count = running;
+        let block = [slot[0], slot[1], slot[2], slot[3]];
+        slot[..4].copy_from_slice(&running);
         for k in 0..4 {
             running[k] += block[k];
         }
@@ -1131,9 +1567,10 @@ fn write_fm_index(path: &Path, bref: &[u8]) -> Result<()> {
     // position is never set, but it does mean a reader MUST sign-extend consistently (we mirror it
     // with `i8` in `FmIndex`, not `u8`).
     // ---- Step E: the sampled suffix array ------------------------------------------------------
-    // `sa[8k]`, already split 40-bit by `build_bwt_and_samples` above (which is what lets the
-    // streaming backend avoid ever holding `sa`).
-    debug_assert_eq!(sa_ms_byte.len(), sa_count);
+    // `samples` already holds `sa[8k]`'s 40-bit split, produced by
+    // `build_bwt_and_samples` above (which is what lets the streaming backend avoid ever holding
+    // `sa`).
+    debug_assert_eq!(samples.len(), 5 * sa_count);
 
     // Serialize. Field ORDER here is the format: header, counts, all checkpoints, then the two SA
     // arrays as separate blocks (ms_byte first, then ls_word: the C writes them in that order at
@@ -1142,23 +1579,152 @@ fn write_fm_index(path: &Path, bref: &[u8]) -> Result<()> {
     // `fwrite` of the packed `CP_OCC` struct: 4 x i64 then 4 x u64, no padding (both members are
     // 8-byte aligned so `align(64)` adds none), 64 bytes exactly.
     // ---- Step F: serialize --------------------------------------------------------------------
-    let mut out = BufWriter::new(File::create(path)?);
+    let mut out = BufWriter::new(create_output(path)?);
     out.write_all(&(n as i64).to_le_bytes())?;
     for c in count {
         out.write_all(&c.to_le_bytes())?;
     }
-    for (block_count, block_one_hot) in cp_count.iter().zip(one_hot.iter()) {
-        for &v in block_count {
-            out.write_all(&v.to_le_bytes())?;
-        }
-        for &v in block_one_hot {
-            out.write_all(&v.to_le_bytes())?;
-        }
-    }
-    out.write_all(&sa_ms_byte)?;
-    for &v in &sa_ls_word {
+    // A mask written as its `i64` bits has the same little-endian bytes as the `u64`.
+    for &v in cp.iter() {
         out.write_all(&v.to_le_bytes())?;
     }
+    // `sa_ms_byte`, then `sa_ls_word`, already laid out as the file wants them.
+    out.write_all(&samples)?;
+    out.write_all(&sentinel_index.to_le_bytes())?;
+    out.flush()?;
+    Ok(())
+}
+
+/// Steps C-F of [`write_fm_index`] for the streaming `capsa` backend. CaPS-SA's external-memory
+/// sort emits the suffix array in rank order, and each row goes straight into the file: a 64-row
+/// checkpoint record is written as soon as its block closes, so neither the suffix array, the BWT
+/// nor the checkpoint array is ever resident. Only `bref` and the `5 * sa_count`-byte samples
+/// (which the format places after every checkpoint) stay in RAM.
+///
+/// A private same-directory file is published without replacing an existing BWT only
+/// after the final flush. Failed builds leave the published path untouched.
+#[cfg(feature = "capsa")]
+fn write_fm_body(
+    path: &Path,
+    bref: Vec<u8>,
+    n: usize,
+    sa_count: usize,
+    count: [i64; 5],
+) -> Result<()> {
+    let directory = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".bwa-fm-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    let staged = builder.tempfile_in(directory)?;
+    stream_fm_file(staged.as_file().try_clone()?, &bref, n, sa_count, count)?;
+    staged
+        .persist_noclobber(path)
+        .map_err(|error| error.error)?;
+    Ok(())
+}
+
+/// The body of the `capsa` [`write_fm_body`]: same bytes, in the same order, as the array path.
+#[cfg(feature = "capsa")]
+fn stream_fm_file(
+    staged: File,
+    bref: &[u8],
+    n: usize,
+    sa_count: usize,
+    count: [i64; 5],
+) -> Result<()> {
+    let two_l = bref.len();
+    assert!(two_l > 0, "reference must be non-empty");
+    debug_assert_eq!(n, two_l + 1);
+
+    let mut out = BufWriter::with_capacity(1 << 20, staged);
+    out.write_all(&(n as i64).to_le_bytes())?;
+    for c in count {
+        out.write_all(&c.to_le_bytes())?;
+    }
+    // `sa_ms_byte` then `sa_ls_word`, laid out as the file wants them.
+    let mut samples = vec![0u8; 5 * sa_count];
+    let (sa_ms_byte, sa_ls_word) = samples.split_at_mut(sa_count);
+    // `-1` until row with `sa == 0` is seen; asserted below.
+    let mut sentinel_index: i64 = -1;
+    // Next row. Invariant at each `push`: every checkpoint for a block below `row / 64` is written;
+    // `running[c]` counts `c` in rows `0 .. row / 64 * 64`, `block[c]` and `one_hot[c]` cover the
+    // open block's rows, the latest in bit 0 (shifted in MSB-first, as the array path does).
+    let mut row = 0usize;
+    let mut running = [0i64; 4];
+    let mut block = [0i64; 4];
+    let mut one_hot = [0u64; 4];
+    let write_cp = |out: &mut BufWriter<File>, running: &[i64; 4], one_hot: &[u64; 4]| {
+        for v in running {
+            out.write_all(&v.to_le_bytes())?;
+        }
+        for m in one_hot {
+            out.write_all(&m.to_le_bytes())?;
+        }
+        std::io::Result::Ok(())
+    };
+    // `sa_value` is `sa[row]`, a 2L-space POSITION.
+    let mut push = |sa_value: u64| -> std::io::Result<()> {
+        let symbol = if sa_value == 0 {
+            sentinel_index = row as i64;
+            SENTINEL_CODE
+        } else {
+            bref[sa_value as usize - 1]
+        };
+        if row.is_multiple_of(SA_SAMPLE_STRIDE) {
+            let k = row / SA_SAMPLE_STRIDE;
+            sa_ls_word[4 * k..4 * k + 4].copy_from_slice(&(sa_value as u32).to_le_bytes());
+            sa_ms_byte[k] = (sa_value >> 32) as u8;
+        }
+        for w in one_hot.iter_mut() {
+            *w <<= 1;
+        }
+        if symbol < 4 {
+            one_hot[symbol as usize] |= 1;
+            block[symbol as usize] += 1;
+        }
+        row += 1;
+        if row.is_multiple_of(CP_BLOCK_SIZE) {
+            write_cp(&mut out, &running, &one_hot)?;
+            for c in 0..4 {
+                running[c] += block[c];
+            }
+            block = [0; 4];
+            one_hot = [0; 4];
+        }
+        Ok(())
+    };
+    // Row 0 is the empty suffix, `sa[0] = 2L`, which `build_ext_mem` (no sentinel) never emits:
+    // its `k`-th call carries `sa[k + 1]`.
+    push(two_l as u64)?;
+    caps_sa::build_ext_mem(bref, &caps_sa::ExtMemOpts::default(), &mut push)?;
+    assert_eq!(
+        row,
+        n,
+        "CaPS-SA emitted {} rows, expected {}",
+        row - 1,
+        n - 1
+    );
+    assert!(
+        sentinel_index >= 0,
+        "suffix array must contain the sentinel (0)"
+    );
+    // The last record, `(N >> 6) + 1` in all: the partial block (or the empty guard block when
+    // 64 divides N), its rows left-aligned at bit 63 and the padding rows past N set no bit.
+    let tail = n % CP_BLOCK_SIZE;
+    if tail > 0 {
+        for w in one_hot.iter_mut() {
+            *w <<= CP_BLOCK_SIZE - tail;
+        }
+    }
+    write_cp(&mut out, &running, &one_hot)?;
+    out.write_all(&samples)?;
     out.write_all(&sentinel_index.to_le_bytes())?;
     out.flush()?;
     Ok(())
@@ -1168,26 +1734,452 @@ fn write_fm_index(path: &Path, bref: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// A rebuild replaces each file with a new inode, so a running `mem` that mmapped the old .pac
-    /// keeps reading the old bytes instead of a truncated file (SIGBUS).
+    #[cfg(all(feature = "capsa", unix))]
     #[test]
-    #[cfg(unix)]
-    fn rebuild_never_truncates_in_place() {
-        use std::os::unix::fs::MetadataExt;
-        let dir = std::env::temp_dir().join(format!("bwa-reidx-{}", std::process::id()));
+    fn streaming_stage_never_truncates_hard_linked_reference() {
+        let dir = tempfile::tempdir().unwrap();
+        let fasta = dir.path().join("input.fa");
+        let bwt = dir.path().join("index.bwt.2bit.64");
+        let old_tmp = dir.path().join("index.bwt.2bit.64.tmp");
+        let bytes = b">x\nACGTACGT\n";
+        std::fs::write(&fasta, bytes).unwrap();
+        std::fs::hard_link(&fasta, &old_tmp).unwrap();
+        write_fm_index(&bwt, vec![0, 1, 2, 3, 0, 1, 2, 3]).unwrap();
+        assert_eq!(std::fs::read(&fasta).unwrap(), bytes);
+        assert_eq!(std::fs::read(&old_tmp).unwrap(), bytes);
+        assert_ne!(std::fs::read(&bwt).unwrap(), bytes);
+    }
+
+    #[cfg(feature = "capsa")]
+    #[test]
+    fn streaming_stage_never_replaces_existing_bwt() {
+        let dir = tempfile::tempdir().unwrap();
+        let bwt = dir.path().join("index.bwt.2bit.64");
+        std::fs::write(&bwt, b"keep").unwrap();
+        assert!(write_fm_index(&bwt, vec![0, 1, 2, 3, 0, 1, 2, 3]).is_err());
+        assert_eq!(std::fs::read(&bwt).unwrap(), b"keep");
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn ordinary_long_prefix_does_not_require_impossible_seed_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = dir.path().join("x".repeat(240));
+        let reservation = IndexBuildReservation::acquire(&prefix).unwrap();
+        reservation.finish().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn drive_relative_prefix_keeps_component_names() {
+        use std::path::Component;
+
+        let current = std::env::current_dir().unwrap();
+        let drive = match current.components().next() {
+            Some(Component::Prefix(prefix)) => prefix.as_os_str(),
+            _ => panic!("Windows current directory has no drive prefix"),
+        };
+        for remainder in [
+            "relative-index",
+            r"relative-index\.",
+            r"relative-index\..",
+            "",
+        ] {
+            let mut spelling = drive.to_os_string();
+            spelling.push(remainder);
+            let spelling = PathBuf::from(spelling);
+            let anchored = absolute_prefix(&spelling).unwrap();
+            assert!(anchored.is_absolute(), "{}", anchored.display());
+            for extension in INDEX_EXTENSIONS {
+                assert_eq!(
+                    std::path::absolute(sibling(&spelling, extension)).unwrap(),
+                    sibling(&anchored, extension)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn prefix_dot_component_keeps_builder_and_loader_names_equal() {
+        let dir = tempfile::tempdir().unwrap();
+        let subdir = dir.path().join("dot");
+        std::fs::create_dir(&subdir).unwrap();
+        let prefix = subdir.join(".");
+        let fasta = dir.path().join("source.fa");
+        std::fs::write(&fasta, b">c\nACGTACGT\n").unwrap();
+        let mut reservation = IndexBuildReservation::acquire(&prefix).unwrap();
+        reservation
+            .build_requested(&fasta, false, true, || Ok(()))
+            .unwrap();
+        reservation.finish().unwrap();
+        assert!(sibling(&prefix, "bwt.2bit.64").exists());
+    }
+
+    #[test]
+    fn historical_mixed_case_base_can_be_built_fresh() {
+        let root = tempfile::tempdir().unwrap();
+        let fasta = root.path().join("source.fa");
+        std::fs::write(&fasta, b">c\nACGTACGT\n").unwrap();
+        let prefix = root.path().join("index.METH");
+        let mut reservation = IndexBuildReservation::acquire(&prefix).unwrap();
+        reservation
+            .build_methylation(&fasta, true, false, || Ok(()))
+            .unwrap();
+        reservation.finish().unwrap();
+        assert!(sibling(&prefix, "pac").exists());
+        assert!(sibling(&sibling(&prefix, "meth"), "bwt.2bit.64").exists());
+    }
+
+    #[test]
+    fn mixed_case_base_respects_the_directory_case_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let fasta = dir.path().join("source.fa");
+        let base = dir.path().join("index");
+        let mixed = sibling(&base, "METH");
+        let case_a = dir.path().join("case-a");
+        std::fs::write(&case_a, b"").unwrap();
+        let folds_case = dir.path().join("case-A").exists();
+        std::fs::write(&fasta, b">c\nACGTACGT\n").unwrap();
+        build_index_with_prefix(&fasta, &base).unwrap();
+        let original = std::fs::read(sibling(&base, "pac")).unwrap();
+
+        let result = IndexBuildReservation::acquire(&mixed);
+        if folds_case {
+            assert!(result.err().unwrap().to_string().contains("output exists"));
+            assert!(!sibling(&mixed, "pac").exists());
+        } else {
+            let mut reservation = result.unwrap();
+            reservation
+                .build_methylation(&fasta, true, false, || Ok(()))
+                .unwrap();
+            reservation.finish().unwrap();
+            assert!(sibling(&mixed, "pac").exists());
+            assert!(sibling(&sibling(&mixed, "meth"), "bwt.2bit.64").exists());
+        }
+        assert_eq!(std::fs::read(sibling(&base, "pac")).unwrap(), original);
+        assert!(!sibling(&mixed, BUILD_MARKER_EXTENSION).exists());
+    }
+
+    #[test]
+    fn reservation_is_single_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let fasta = dir.path().join("source.fa");
+        let prefix = dir.path().join("index");
+        std::fs::write(&fasta, b">alt1\nACGTACGT\n").unwrap();
+        let mut reservation = IndexBuildReservation::acquire(&prefix).unwrap();
+        reservation
+            .build_requested(&fasta, false, false, || Ok(()))
+            .unwrap();
+        let error = reservation
+            .build_requested(&fasta, false, false, || Ok(()))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("already used"), "{error}");
+        reservation.finish().unwrap();
+    }
+
+    /// Once a complete generation exists, a same-length reference must not replace any component.
+    #[test]
+    fn existing_index_generation_is_refused_unchanged() {
+        let dir = std::env::temp_dir().join(format!(
+            "bwa-reidx-refuse-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let fasta = dir.join("t.fa");
         std::fs::write(&fasta, b">c\nACGTACGTTTGACCA\n").unwrap();
         build_index(&fasta).unwrap();
-        let old = std::fs::File::open(dir.join("t.fa.pac")).unwrap();
-        let old_bytes = std::fs::read(dir.join("t.fa.pac")).unwrap();
-        build_index(&fasta).unwrap();
-        for ext in ["pac", "ann", "amb", "0123", "bwt.2bit.64"] {
-            assert!(dir.join(format!("t.fa.{ext}")).exists(), "{ext}");
+
+        let before: Vec<_> = ["pac", "ann", "amb", "0123", "bwt.2bit.64"]
+            .map(|ext| {
+                let path = dir.join(format!("t.fa.{ext}"));
+                (path.clone(), std::fs::read(path).unwrap())
+            })
+            .into_iter()
+            .collect();
+
+        std::fs::write(&fasta, b">c\nTTGACCAACGTACGT\n").unwrap();
+        let err = build_index(&fasta).unwrap_err().to_string();
+        assert!(err.contains("output exists"), "{err}");
+        for (path, bytes) in before {
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
         }
-        let new_ino = std::fs::metadata(dir.join("t.fa.pac")).unwrap().ino();
-        assert_ne!(old.metadata().unwrap().ino(), new_ino);
-        assert_eq!(old.metadata().unwrap().len(), old_bytes.len() as u64);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn every_component_blocks_even_when_not_requested() {
+        let root = std::env::temp_dir().join(format!(
+            "bwa-reidx-components-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        for ext in INDEX_EXTENSIONS {
+            let dir = root.join(ext.replace('.', "-"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let fasta = dir.join("t.fa");
+            let output = dir.join(format!("t.fa.{ext}"));
+            std::fs::write(&fasta, b">c\nACGT\n").unwrap();
+            std::fs::write(&output, b"keep").unwrap();
+            let err = build_index_parts(&fasta, &fasta, false, false)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("output exists"), "{ext}: {err}");
+            assert_eq!(std::fs::read(&output).unwrap(), b"keep");
+            assert!(!sibling(&fasta, BUILD_MARKER_EXTENSION).exists());
+            assert!(!sibling(&fasta, "pac").exists() || ext == "pac");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A marker left by a killed build names the dead PID and the partial files, and removes nothing.
+    #[cfg(unix)]
+    #[test]
+    fn dead_builder_marker_is_explained_not_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = dir.path().join("t");
+        let marker = sibling(&prefix, BUILD_MARKER_EXTENSION);
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        std::fs::write(&marker, format!("pid={pid}\n")).unwrap();
+        std::fs::write(sibling(&prefix, "pac"), b"partial").unwrap();
+
+        let err = match IndexBuildReservation::acquire(&prefix) {
+            Ok(_) => panic!("acquired a prefix with a leftover marker"),
+            Err(error) => error.to_string(),
+        };
+        assert!(err.contains(&format!("pid {pid}) is not running")), "{err}");
+        assert!(err.contains("t.pac"), "{err}");
+        assert!(marker.exists());
+        assert_eq!(std::fs::read(sibling(&prefix, "pac")).unwrap(), b"partial");
+    }
+
+    #[test]
+    fn build_marker_serializes_builders_and_is_removed() {
+        let dir = std::env::temp_dir().join(format!(
+            "bwa-reidx-marker-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let prefix = dir.join("t");
+        let marker = sibling(&prefix, BUILD_MARKER_EXTENSION);
+
+        let first = IndexBuildReservation::acquire(&prefix).unwrap();
+        let err = match IndexBuildReservation::acquire(&prefix) {
+            Ok(_) => panic!("a second builder acquired the same prefix"),
+            Err(error) => error.to_string(),
+        };
+        assert!(err.contains("build marker exists"), "{err}");
+        #[cfg(unix)]
+        assert!(err.contains("may still be running"), "{err}");
+        assert!(marker.exists());
+        first.finish().unwrap();
+        assert!(!marker.exists());
+        assert!(!sibling(&sibling(&prefix, "meth"), BUILD_MARKER_EXTENSION).exists());
+
+        IndexBuildReservation::acquire(&prefix)
+            .unwrap()
+            .finish()
+            .unwrap();
+        assert!(!marker.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn base_and_seed_prefixes_cannot_be_built_independently() {
+        let dir = std::env::temp_dir().join(format!(
+            "bwa-reidx-pair-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fasta = dir.join("ref.fa");
+        let seed_fasta = dir.join("seed.fa");
+        let prefix = dir.join("index");
+        let seed_prefix = sibling(&prefix, "meth");
+        std::fs::write(&fasta, b">a\nACGT\n").unwrap();
+        std::fs::write(&seed_fasta, b">b\nTTTTCCCC\n").unwrap();
+
+        build_index_with_prefix(&fasta, &prefix).unwrap();
+        let err = build_index_with_prefix(&seed_fasta, &seed_prefix)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("output exists"), "{err}");
+        assert!(!sibling(&seed_prefix, "bwt.2bit.64").exists());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn adjacent_historical_seed_pairs_cannot_be_built_in_either_order() {
+        let root = tempfile::tempdir().unwrap();
+        for reverse in [false, true] {
+            let dir = root
+                .path()
+                .join(if reverse { "reverse" } else { "forward" });
+            std::fs::create_dir_all(&dir).unwrap();
+            let first_fasta = dir.join("first.fa");
+            let second_fasta = dir.join("second.fa");
+            let historical_base = dir.join("index.METH");
+            let child = sibling(&historical_base, "meth");
+            std::fs::write(&first_fasta, b">a\nACGTACGT\n").unwrap();
+            std::fs::write(&second_fasta, b">b\nTTTTCCCC\n").unwrap();
+            let (first, second) = if reverse {
+                (&historical_base, &child)
+            } else {
+                (&child, &historical_base)
+            };
+
+            build_index_with_prefix(&first_fasta, first).unwrap();
+            let error = build_index_with_prefix(&second_fasta, second)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("output exists"), "{reverse}: {error}");
+        }
+    }
+
+    #[test]
+    fn hidden_meth_suffix_uses_the_same_pair_as_the_loader() {
+        let hidden = Path::new("dir/.meth");
+        let (base, seed) = semantic_prefixes(hidden, directory_matches_seed_suffix).unwrap();
+        assert_eq!(base.as_os_str().as_encoded_bytes(), b"dir/");
+        assert_eq!(seed, hidden);
+    }
+
+    #[test]
+    fn unicode_seed_alias_uses_the_directory_match() {
+        let requested = Path::new("dir/index.me\u{200d}th");
+        let (base, seed) = semantic_prefixes(requested, |prefix, suffix| {
+            assert_eq!(prefix, requested);
+            assert_eq!(suffix, "me\u{200d}th");
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(base, Path::new("dir/index"));
+        assert_eq!(seed, requested);
+
+        let (base, seed) = semantic_prefixes(requested, |_, _| Ok(false)).unwrap();
+        assert_eq!(base, requested);
+        assert_eq!(seed, sibling(requested, "meth"));
+    }
+
+    #[test]
+    fn unicode_seed_prefix_respects_real_directory_equivalence() {
+        let dir = tempfile::tempdir().unwrap();
+        let fasta = dir.path().join("source.fa");
+        std::fs::write(&fasta, b">c\nACGTACGT\n").unwrap();
+        std::fs::write(dir.path().join("probe.meth"), b"").unwrap();
+        let aliases_seed = dir.path().join("probe.me\u{200d}th").exists();
+        for alias_first in [false, true] {
+            let base = dir
+                .path()
+                .join(if alias_first { "reverse" } else { "forward" });
+            let alias = sibling(&base, "me\u{200d}th");
+            let (first, second) = if alias_first {
+                (&alias, &base)
+            } else {
+                (&base, &alias)
+            };
+            build_index_with_prefix(&fasta, first).unwrap();
+            let first_pac = sibling(first, "pac");
+            let first_before = std::fs::read(&first_pac).unwrap();
+            let second_build = build_index_with_prefix(&fasta, second);
+            if aliases_seed {
+                assert!(second_build
+                    .unwrap_err()
+                    .to_string()
+                    .contains("output exists"));
+                assert!(!sibling(second, "pac").exists());
+            } else {
+                second_build.unwrap();
+                assert!(sibling(second, "pac").exists());
+            }
+            assert_eq!(std::fs::read(first_pac).unwrap(), first_before);
+        }
+    }
+
+    #[test]
+    fn reservation_anchors_relative_paths_and_preserves_name_limit() {
+        let dir = PathBuf::from(format!(
+            ".bwa-reidx-relative-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let reservation = IndexBuildReservation::acquire(&dir.join("index")).unwrap();
+        assert!(reservation.requested_prefix().is_absolute());
+        assert!(reservation.base.path.is_absolute());
+        assert!(reservation.meth.path.is_absolute());
+        assert!(format!(".meth.{BUILD_MARKER_EXTENSION}").len() <= ".bwt.2bit.64".len());
+        reservation.finish().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn component_appearing_after_preflight_is_not_truncated() {
+        let dir = std::env::temp_dir().join(format!(
+            "bwa-reidx-late-component-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let prefix = dir.join("t");
+        let reservation = IndexBuildReservation::acquire(&prefix).unwrap();
+        let pac = sibling(&prefix, "pac");
+        std::fs::write(&pac, b"keep").unwrap();
+        assert!(create_output(&pac).is_err());
+        assert_eq!(std::fs::read(&pac).unwrap(), b"keep");
+        drop(reservation);
+        assert!(!sibling(&prefix, BUILD_MARKER_EXTENSION).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_component_symlink_is_an_existing_output() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!(
+            "bwa-reidx-dangling-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let prefix = dir.join("t");
+        let pac = sibling(&prefix, "pac");
+        symlink(dir.join("missing"), &pac).unwrap();
+        let err = match IndexBuildReservation::acquire(&prefix) {
+            Ok(_) => panic!("a dangling component symlink was accepted"),
+            Err(error) => error.to_string(),
+        };
+        assert!(err.contains("output exists"), "{err}");
+        assert!(std::fs::symlink_metadata(&pac).is_ok());
+        assert!(!sibling(&prefix, BUILD_MARKER_EXTENSION).exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1200,6 +2192,7 @@ mod tests {
         std::fs::write(&fasta, b">a\n>b\n").unwrap();
         assert!(build_index(&fasta).is_err());
         assert!(!dir.join("t.fa.pac").exists());
+        assert!(!sibling(&fasta, BUILD_MARKER_EXTENSION).exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1239,10 +2232,12 @@ mod tests {
         let bns = crate::bntseq::BntSeq::load(&fasta).unwrap();
         assert_eq!(bns.contigs[0].comment(), b"caf\xe9 x");
 
-        std::fs::write(&fasta, b">c\xe9\nACGT\n").unwrap();
-        assert!(build_index(&fasta).is_err(), "a name has to be text");
-        std::fs::write(&fasta, b">c\nAC\xe9GT\n").unwrap();
-        assert!(build_index(&fasta).is_err(), "a base has to be ASCII");
+        let bad_name = dir.join("bad-name.fa");
+        std::fs::write(&bad_name, b">c\xe9\nACGT\n").unwrap();
+        assert!(build_index(&bad_name).is_err(), "a name has to be text");
+        let bad_base = dir.join("bad-base.fa");
+        std::fs::write(&bad_base, b">c\nAC\xe9GT\n").unwrap();
+        assert!(build_index(&bad_base).is_err(), "a base has to be ASCII");
 
         std::fs::remove_dir_all(&dir).ok();
     }

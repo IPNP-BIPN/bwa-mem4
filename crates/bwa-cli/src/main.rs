@@ -44,36 +44,48 @@ struct MiMalloc;
 unsafe impl std::alloc::GlobalAlloc for MiMalloc {
     #[inline]
     unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
-        use libmimalloc_sys::{mi_malloc, mi_malloc_aligned};
-        if l.align() <= 8 {
-            mi_malloc(l.size()).cast()
-        } else {
-            mi_malloc_aligned(l.size(), l.align()).cast()
+        // SAFETY: the caller upholds this function's `# Safety` contract.
+        unsafe {
+            use libmimalloc_sys::{mi_malloc, mi_malloc_aligned};
+            if l.align() <= 8 {
+                mi_malloc(l.size()).cast()
+            } else {
+                mi_malloc_aligned(l.size(), l.align()).cast()
+            }
         }
     }
 
     #[inline]
     unsafe fn alloc_zeroed(&self, l: std::alloc::Layout) -> *mut u8 {
-        use libmimalloc_sys::{mi_zalloc, mi_zalloc_aligned};
-        if l.align() <= 8 {
-            mi_zalloc(l.size()).cast()
-        } else {
-            mi_zalloc_aligned(l.size(), l.align()).cast()
+        // SAFETY: the caller upholds this function's `# Safety` contract.
+        unsafe {
+            use libmimalloc_sys::{mi_zalloc, mi_zalloc_aligned};
+            if l.align() <= 8 {
+                mi_zalloc(l.size()).cast()
+            } else {
+                mi_zalloc_aligned(l.size(), l.align()).cast()
+            }
         }
     }
 
     #[inline]
     unsafe fn dealloc(&self, p: *mut u8, _: std::alloc::Layout) {
-        libmimalloc_sys::mi_free(p.cast());
+        // SAFETY: the caller upholds this function's `# Safety` contract.
+        unsafe {
+            libmimalloc_sys::mi_free(p.cast());
+        }
     }
 
     #[inline]
     unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, size: usize) -> *mut u8 {
-        use libmimalloc_sys::{mi_realloc, mi_realloc_aligned};
-        if l.align() <= 8 {
-            mi_realloc(p.cast(), size).cast()
-        } else {
-            mi_realloc_aligned(p.cast(), size, l.align()).cast()
+        // SAFETY: the caller upholds this function's `# Safety` contract.
+        unsafe {
+            use libmimalloc_sys::{mi_realloc, mi_realloc_aligned};
+            if l.align() <= 8 {
+                mi_realloc(p.cast(), size).cast()
+            } else {
+                mi_realloc_aligned(p.cast(), size, l.align()).cast()
+            }
         }
     }
 }
@@ -81,7 +93,8 @@ unsafe impl std::alloc::GlobalAlloc for MiMalloc {
 /// mimalloc returns freed pages to the OS a second after they empty (`purge_delay`), and the
 /// next chunk faults them back in: on Linux that is `MADV_DONTNEED` plus a zeroed page per touch,
 /// measured at 1.8% of the cycles on a Neoverse N2 (0.5% on an M4), for +8% peak RSS on chr21 and
-/// none on a human index. Never purging keeps them; `MIMALLOC_PURGE_DELAY` still overrides.
+/// none on a human index. Never purging keeps them (`mem` only); `MIMALLOC_PURGE_DELAY` still
+/// overrides.
 #[cfg(feature = "mimalloc")]
 fn keep_freed_pages() {
     extern "C" {
@@ -206,11 +219,16 @@ fn main() -> anyhow::Result<()> {
     // reads the environment (which allocates) and the allocator must never do that itself; every
     // allocation before this line goes uncounted, which is clap's parsing and nothing else.
     bwa_mem4::stage_alloc::init();
-    #[cfg(feature = "mimalloc")]
-    keep_freed_pages();
     match Cli::parse().cmd {
+        // `index` keeps mimalloc's purge: each stage frees arrays the size of the genome (the
+        // FASTA, the forward codes, a whole plain index before the `--meth` one), and kept they
+        // sit under the suffix array's peak.
         Cmd::Index(args) => cmd_index::run(args),
-        Cmd::Mem(args) => cmd_mem::run(args, &argv),
+        Cmd::Mem(args) => {
+            #[cfg(feature = "mimalloc")]
+            keep_freed_pages();
+            cmd_mem::run_cli(args, &argv)
+        }
         Cmd::Version => {
             println!("{}", env!("CARGO_PKG_VERSION"));
             Ok(())

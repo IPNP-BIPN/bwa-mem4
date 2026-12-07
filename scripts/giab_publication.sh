@@ -32,7 +32,9 @@ SKIP_FULL="${SKIP_FULL:-0}"
 for f in "$M4" "$M2" "$FASTA" "$SUB1" "$SUB2"; do [ -e "$f" ] || { echo "missing $f" >&2; exit 1; }; done
 [ "$SKIP_FULL" = 1 ] || for f in "$FULL1" "$FULL2"; do [ -e "$f" ] || { echo "missing $f" >&2; exit 1; }; done
 
-OUT="${OUT:-$DATA/publication_$(date +%Y%m%d_%H%M%S)}"; mkdir -p "$OUT"
+OUT="${OUT:-$DATA/publication_$(date +%Y%m%d_%H%M%S)-$$}"
+mkdir -p "$(dirname "$OUT")" || exit 1
+mkdir "$OUT" || exit 1
 LOG="$OUT/results.log"; TSV="$OUT/runs.tsv"; cp "$0" "$OUT/"
 say() { echo "$@" | tee -a "$LOG"; }
 printf "phase\tmode\ttool\trep\twall_s\tuser_s\tsys_s\trss_gb\trecords\tmd5\tload_max\tload_start\n" >"$TSV"
