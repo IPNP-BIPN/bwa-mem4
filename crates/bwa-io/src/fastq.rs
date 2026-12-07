@@ -99,6 +99,8 @@ pub struct Record {
     /// tab-separated field of the SAM line, after every tag including RG:Z/SA:Z/XA:Z; it is not a
     /// typed `TAG:TYPE:VALUE` tag.
     comment_len: u32,
+    /// Bit mask of explicit mate numbers from the FASTQ name and comment.
+    mate_labels: u8,
     /// Whether FASTQ line 4 is present, i.e. whether `seq_len` bytes of Phred+33 quality follow the
     /// sequence. A flag rather than a length because quality is always exactly as long as the
     /// sequence, and rather than `comment_len`'s zero-means-absent trick because a zero-length read
@@ -1064,6 +1066,11 @@ impl FastqReader {
                     name_len: name.len() as u32,
                     seq_len: seq.len() as u32,
                     comment_len: comment_len as u32,
+                    mate_labels: if qual.is_some() {
+                        mate_labels(rec.id(), name.len(), comment)
+                    } else {
+                        0
+                    },
                     has_qual: qual.is_some(),
                     bases,
                     buf: buf.into_boxed_slice(),
@@ -1136,6 +1143,11 @@ struct RecordStream {
     /// Chunks from the reader thread, or the first error it hit. `None` once dropped, which is how
     /// [`Drop`] releases the thread before joining it.
     rx: Option<std::sync::mpsc::Receiver<Result<Vec<Record>>>>,
+    /// Nonregular streams read their first chunk eagerly, then wait for a request before the
+    /// next chunk. This keeps their producers idle while the consumer validates a ready chunk.
+    request_tx: Option<std::sync::mpsc::SyncSender<()>>,
+    /// A nonregular chunk is in flight. Its first chunk starts at spawn.
+    request_pending: bool,
     /// The chunk currently being handed out, record by record.
     cur: std::vec::IntoIter<Record>,
     /// Set once the stream has yielded its last record or reported its error, so a second call
@@ -1152,6 +1164,14 @@ impl RecordStream {
     /// item rather than at construction; the caller sees it on the first [`Self::next_record`].
     fn spawn(path: std::path::PathBuf, nt4: bool) -> Self {
         let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Vec<Record>>>(STREAM_CHUNK_DEPTH);
+        let streamed = path == std::path::Path::new("-")
+            || !std::fs::metadata(&path).is_ok_and(|m| m.is_file());
+        let (request_tx, request_rx) = if streamed {
+            let (request_tx, request_rx) = std::sync::mpsc::sync_channel(0);
+            (Some(request_tx), Some(request_rx))
+        } else {
+            (None, None)
+        };
         let handle = std::thread::spawn(move || {
             let mut reader = match FastqReader::from_path(&path) {
                 Ok(r) if nt4 => r.nt4(),
@@ -1188,13 +1208,31 @@ impl RecordStream {
                 if last {
                     return;
                 }
+                // Both producers still open their first FIFO chunk concurrently. Once a full
+                // chunk is delivered, do not read ahead until its records have been consumed.
+                if request_rx.as_ref().is_some_and(|rx| rx.recv().is_err()) {
+                    return;
+                }
             }
         });
         Self {
             rx: Some(rx),
+            request_tx,
+            request_pending: streamed,
             cur: Vec::new().into_iter(),
             done: false,
             handle: Some(handle),
+        }
+    }
+
+    /// Start the next nonregular chunk without waiting for it. The paired reader requests both
+    /// mates before waiting for either, avoiding a coupled FIFO writer blocking on the second.
+    fn request_next_chunk(&mut self) {
+        if let Some(tx) = &self.request_tx {
+            if !self.request_pending && !self.done && self.cur.len() == 0 {
+                let _ = tx.send(());
+                self.request_pending = true;
+            }
         }
     }
 
@@ -1207,8 +1245,11 @@ impl RecordStream {
             if self.done {
                 return Ok(None);
             }
+            self.request_next_chunk();
             // `recv` failing means every sender is gone, i.e. the thread returned: end of file.
-            match self.rx.as_ref().map(std::sync::mpsc::Receiver::recv) {
+            let received = self.rx.as_ref().map(std::sync::mpsc::Receiver::recv);
+            self.request_pending = false;
+            match received {
                 Some(Ok(Ok(chunk))) => self.cur = chunk.into_iter(),
                 Some(Ok(Err(e))) => {
                     self.done = true;
@@ -1226,8 +1267,16 @@ impl RecordStream {
 impl Drop for RecordStream {
     fn drop(&mut self) {
         // Order matters: releasing the receiver is what unblocks a thread parked in `send`, so it
-        // has to happen before the join or an early return from `next_batch` would deadlock.
+        // has to happen before the join or an early return from `next_batch` would deadlock. A
+        // nonregular producer may instead be waiting for its next request.
+        let unfinished_stream_read = self.request_tx.is_some() && self.request_pending;
+        self.request_tx = None;
         self.rx = None;
+        // A peer may fail while this stream's requested chunk is unfinished. Its FIFO read cannot
+        // be interrupted here, so do not hold up the caller while its writer remains open.
+        if unfinished_stream_read {
+            return; // dropping the handle detaches the producer
+        }
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -1284,7 +1333,7 @@ impl PairedFastqReader {
     /// # Returns
     ///
     /// One `(R1, R2)` tuple per fragment, in file order; empty at EOF. [`Error::Fastq`] if one
-    /// file runs out before the other, or if the two reads of a pair have different names.
+    /// file runs out before the other, the names differ, or an explicit mate label is incorrect.
     pub fn next_batch(&mut self, k_batch: usize) -> Result<Vec<(Record, Record)>> {
         // Invariant at the top of each iteration: `batch` holds the pairs read so far (both files
         // sit at the same ordinal record), `bases_so_far` is the sum of both mates' `seq.len()`
@@ -1292,6 +1341,8 @@ impl PairedFastqReader {
         let mut batch = Vec::new();
         let mut bases_so_far = 0usize;
         while bases_so_far < k_batch {
+            self.r1.request_next_chunk();
+            self.r2.request_next_chunk();
             // Rust: both files are advanced, then the PAIR of answers is matched at once. The three
             // arms below cover all four combinations, and the compiler refuses the code if one is
             // left out. That exhaustiveness is what guarantees the "one file ran out early" case
@@ -1307,6 +1358,14 @@ impl PairedFastqReader {
                             String::from_utf8_lossy(mate1.name()),
                             String::from_utf8_lossy(mate2.name())
                         )));
+                    }
+                    for (record, expected) in [(&mate1, 1), (&mate2, 2)] {
+                        if record.mate_labels & !expected != 0 {
+                            return Err(Error::Fastq(format!(
+                                "read '{}' has an incorrect explicit mate label for input R{expected}",
+                                String::from_utf8_lossy(record.name())
+                            )));
+                        }
                     }
                     bases_so_far += mate1.seq_len() + mate2.seq_len();
                     batch.push((mate1, mate2));
@@ -1359,7 +1418,7 @@ impl InterleavedFastqReader {
     /// # Returns
     ///
     /// One `(R1, R2)` tuple per fragment in file order; empty at EOF. [`Error::Fastq`] on an odd
-    /// trailing record or on two adjacent records whose QNAMEs differ.
+    /// trailing record, differing QNAMEs, or an incorrect explicit mate label.
     pub fn next_batch(&mut self, k_batch: usize) -> Result<Vec<(Record, Record)>> {
         // Invariant at the top of each iteration: `inner` sits on an EVEN record index (a pair
         // boundary), `batch` holds the pairs consumed so far, and `bases_so_far` is their summed
@@ -1387,6 +1446,14 @@ impl InterleavedFastqReader {
                     String::from_utf8_lossy(mate1.name()),
                     String::from_utf8_lossy(mate2.name())
                 )));
+            }
+            for (record, expected) in [(&mate1, 1), (&mate2, 2)] {
+                if record.mate_labels & !expected != 0 {
+                    return Err(Error::Fastq(format!(
+                        "read '{}' has an incorrect explicit mate label for input R{expected}",
+                        String::from_utf8_lossy(record.name())
+                    )));
+                }
             }
             bases_so_far += mate1.seq_len() + mate2.seq_len();
             batch.push((mate1, mate2));
@@ -1455,6 +1522,37 @@ fn split_id(id: &[u8]) -> (&[u8], Option<&[u8]>) {
     // writes `@r1  BX:Z:A` as `\t BX:Z:A`.
     let comment = id.get(name_end + 1..).filter(|c| !c.is_empty());
     (name, comment)
+}
+
+/// Inspect only unambiguous /1, /2 and CASAVA labels. Keep SAM name and comment intact.
+fn mate_labels(id: &[u8], name_len: usize, comment: Option<&[u8]>) -> u8 {
+    let suffix = match id.get(name_len..) {
+        Some([b'/', digit @ (b'1' | b'2'), rest @ ..])
+            if rest.first().is_none_or(|&b| b <= b' ') =>
+        {
+            digit - b'0'
+        }
+        _ => 0,
+    };
+    let Some(comment) = comment else {
+        return suffix;
+    };
+    let comment = comment.trim_ascii_start();
+    let comment = &comment[..first_le_space(comment)];
+    let [digit @ (b'1' | b'2'), b':', b'Y' | b'N', b':', rest @ ..] = comment else {
+        return suffix;
+    };
+    let Some(separator) = rest.iter().position(|&b| b == b':') else {
+        return suffix;
+    };
+    if separator != 0
+        && rest[..separator].iter().all(u8::is_ascii_digit)
+        && !rest[separator + 1..].contains(&b':')
+    {
+        suffix | (digit - b'0')
+    } else {
+        suffix
+    }
 }
 
 /// Length of the read-number suffix bwa trims: the `/` and the single digit after it.
@@ -1989,5 +2087,98 @@ mod tests {
         assert_eq!(split_id(b"read1   "), (&b"read1"[..], Some(&b"  "[..])));
         assert_eq!(split_id(b"r\t BX:Z:A"), (&b"r"[..], Some(&b" BX:Z:A"[..])));
         assert_eq!(split_id(b"read/12"), (&b"read/12"[..], None));
+    }
+
+    /// A coupled writer fills R2's next FIFO chunk before R1's. Both refill requests must be
+    /// issued before either reader waits, while positional pairing and -K boundaries stay intact.
+    #[cfg(unix)]
+    #[test]
+    fn paired_fifo_refill_preserves_order_and_batch_boundaries() {
+        use std::process::Command;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("bwa4_pe_fifo_refill_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = [dir.join("r1.fq"), dir.join("r2.fq")];
+        for path in &paths {
+            assert!(Command::new("mkfifo")
+                .args(["-m", "600"])
+                .arg(path)
+                .status()
+                .unwrap()
+                .success());
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let reader_paths = paths.clone();
+        let reader = std::thread::spawn(move || {
+            let mut reader =
+                PairedFastqReader::from_paths(&reader_paths[0], &reader_paths[1], false).unwrap();
+            let mut seen = 0;
+            loop {
+                // 150 bases per mate make nine-pair batches that cross the FIFO chunk edge.
+                let batch = reader.next_batch(2_700).unwrap();
+                if batch.is_empty() {
+                    break;
+                }
+                assert_eq!(batch.len(), (4_096 - seen).min(9));
+                for (offset, (r1, r2)) in batch.iter().enumerate() {
+                    let name = format!("read{}", seen + offset);
+                    assert_eq!(r1.name(), name.as_bytes());
+                    assert_eq!(r2.name(), name.as_bytes());
+                    assert_eq!(r1.seq(), &[b'A'; 150]);
+                    assert_eq!(r2.seq(), &[b'C'; 150]);
+                }
+                seen += batch.len();
+            }
+            tx.send(seen).unwrap();
+        });
+
+        fn write_chunk(
+            file: &mut std::fs::File,
+            range: std::ops::Range<usize>,
+            mate: u8,
+            base: char,
+        ) {
+            let seq: String = std::iter::repeat_n(base, 150).collect();
+            let qual = "I".repeat(150);
+            for i in range {
+                writeln!(file, "@read{i}/{mate}\n{seq}\n+\n{qual}").unwrap();
+            }
+        }
+
+        let (r2_done_tx, r2_done_rx) = mpsc::channel();
+        let r1_path = paths[0].clone();
+        let r1_writer = std::thread::spawn(move || {
+            let mut r1 = std::fs::OpenOptions::new()
+                .write(true)
+                .open(r1_path)
+                .unwrap();
+            // The extra records let needletail fill its read buffer after record 2,048.
+            write_chunk(&mut r1, 0..2_100, 1, 'A');
+            r2_done_rx.recv().unwrap();
+            write_chunk(&mut r1, 2_100..4_096, 1, 'A');
+        });
+        let r2_writer = std::thread::spawn(move || {
+            let mut r2 = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&paths[1])
+                .unwrap();
+            write_chunk(&mut r2, 0..2_100, 2, 'C');
+            // A sequential request for R1 would deadlock when R2 fills its pipe here.
+            write_chunk(&mut r2, 2_100..4_096, 2, 'C');
+            r2_done_tx.send(()).unwrap();
+        });
+
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(20))
+                .expect("paired FIFO refill stalled or reader failed"),
+            4_096
+        );
+        reader.join().unwrap();
+        r1_writer.join().unwrap();
+        r2_writer.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

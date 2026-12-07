@@ -2301,6 +2301,31 @@ fn hts_local_path(path: &Path) -> PathBuf {
     }
 }
 
+/// Reject identical mate paths and regular-file aliases before spawning either mate reader.
+fn reject_same_mate_file(args: &MemArgs) -> anyhow::Result<()> {
+    let Some(right) = args.reads2.as_deref() else {
+        return Ok(());
+    };
+    let left = &args.reads;
+    if left == right {
+        anyhow::bail!("R1 and R2 refer to the same file: {}", left.display());
+    }
+    if left == Path::new("-") || right == Path::new("-") {
+        return Ok(());
+    }
+    // Leave open errors to the reader and avoid opening streams for identity checks.
+    if let (Ok(l), Ok(r)) = (std::fs::metadata(left), std::fs::metadata(right)) {
+        if l.is_file() && r.is_file() && same_file(left, &l, right, &r)? {
+            anyhow::bail!(
+                "R1 and R2 refer to the same file: {} and {}",
+                left.display(),
+                right.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Whether two existing paths refer to the same file.
 fn same_file(
     left_path: &Path,
@@ -2656,6 +2681,8 @@ fn run_inner(
             return Ok(());
         }
     }
+
+    reject_same_mate_file(&args)?;
 
     // ================= Options and thread pool =================
 
