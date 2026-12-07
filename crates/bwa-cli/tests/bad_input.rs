@@ -123,6 +123,7 @@ fn paired_input_refuses_duplicate_fifo_before_output() {
     let (dir, _) = scratch("duplicate_fifo");
     let fifo = dir.join("reads.fq");
     let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: c_path is NUL-terminated and remains live for the call.
     assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
     let prefix = tiny();
     let output = dir.join("output.sam");
@@ -168,6 +169,7 @@ fn paired_fifo_label_error_returns_before_writer_eof() {
     let paths = [dir.join("r1.fq"), dir.join("r2.fq")];
     for path in &paths {
         let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: c_path is NUL-terminated and remains live for the call.
         assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
     }
     let mut child = Command::new(env!("CARGO_BIN_EXE_bwa-mem4"))
