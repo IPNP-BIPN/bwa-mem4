@@ -1,132 +1,140 @@
-# Contributing
+# Contributing to bwa-mem4
 
-Welcome, and thanks for collaborating. This note is written mainly for **@nh13 (Nils Homer)** to get
-started on the NEON backend, but it applies to any contributor. The project docs (`ROADMAP.md`,
-`DIVERGENCES.md`, `DEPENDENCIES.md`) are in French; this file is in English.
+bwa-mem4 is a Rust reimplementation of bwa-mem2 whose whole value is a promise: the same index
+files and the same SAM, byte for byte, faster. Pipelines adopt it on the strength of that promise,
+so a change here can alter the alignments in someone's variant calls without anyone noticing. We are
+careful about what goes in, and how.
 
-## Branches and releases
+We welcome engagement, and the most useful contributions are often not code. This page explains
+what helps most, when to open a pull request and when to open an issue instead, and how we treat
+AI-assisted work. The technical guide (building, testing, the parity gates, the architecture) comes
+after it, and branches, CI and releases are in [RELEASING.md](RELEASING.md). The project docs
+(`ROADMAP.md`, `DIVERGENCES.md`, `DEPENDENCIES.md`) are in French; this file is in English.
 
-- **`dev` is the default branch and the target for every pull request.** `main` is the released
-  line: it only ever advances by merging `dev`, so anything on `main` has been through CI and, for
-  a release, through the manual gates below.
-- Work happens on a topic branch off `dev` (`feat/...`, `fix/...`, `perf/...`, `ci/...`), and lands
-  in `dev` by PR. Both CI workflows run on every PR, so a red gate is visible before review rather
-  than after merge.
-- **What runs where, and why.** A pull request builds and tests on Linux x86_64 and Linux arm64,
-  plus the full 58-case parity gate. A push to `dev` or `main` additionally builds on macOS arm64
-  and macOS x86_64. Nothing runs twice: `push` is limited to the long-lived branches, so a commit
-  on a PR branch no longer triggers an identical second run.
+## In short
 
-  This is a cost decision, and the reason is a billing multiplier rather than a slow job. On a
-  private repository GitHub bills macOS runners at 10x: measured here, macos-15-intel took 2.9
-  minutes and was charged 29, macos-14 took 1.5 and was charged 15, while the two Linux jobs
-  together took 2.2 and were charged 2. Two jobs that were not the slowest accounted for 96% of the
-  bill. Neither SIMD path loses coverage, because `ubuntu-24.04-arm` compiles and runs the NEON
-  kernels and `ubuntu-22.04` the AVX2 ones. What macOS adds is the operating system itself, checked
-  before code reaches a long-lived branch and again on every release.
-- **The AVX-512 kernels are checked by an emulator, and you should know why.** No GitHub-hosted
-  runner reliably has AVX-512: the `ubuntu-22.04` pool is uniformly AMD EPYC 7763 (Zen 3, no
-  AVX-512), and although `ubuntu-24.04` now sometimes draws a part that exposes `avx512bw`, it is
-  roughly one draw in six. For months that meant three byte-identity tests self-skipped everywhere
-  and CI stayed green about kernels that had never executed anywhere at all.
+- **Issues and reproducible differences from bwa-mem2 are the most valuable contributions right
+  now.** A small reference and a few reads on which our output differs from bwa-mem2's are often
+  worth more to us than a pull request.
+- **Open an issue before a pull request**, unless you are in one of the groups listed under
+  [Who can open a pull request](#who-can-open-a-pull-request). Pull requests that nobody invited may
+  be closed without review.
+- **AI-assisted work is accepted, and is the norm in bwa-mem4, but a person is responsible for every
+  issue and pull request.** That person must understand the change, make its decisions and stand
+  behind it. AI-generated pull requests without significant evidence of human engagement will be
+  closed.
+- **We treat a pull request as a detailed description of a problem plus one possible solution**,
+  not as a request to merge that code. We may ask for major changes, or write our own version and
+  credit you for it.
 
-  `.github/workflows/avx512-check.yml` fixes that with **Intel SDE**, pinned by URL and SHA-256. It
-  runs on every pull request touching `crates/bwa-neon/**`, weekly, and on dispatch. Two arms, and
-  the pair is the point: `-skx` is the ISA floor, because the runtime dispatch selects those kernels
-  on `avx512bw` alone and Skylake-X has it without VBMI or VNNI, so an instruction from a newer set
-  slipping into a BW-gated block fails there instead of in a user's alignment; `-spr` is the target
-  the kernels were tuned against. A third step reads SDE's dynamic instruction mix and fails if the
-  kernel never issued an EVEX-encoded instruction, so "the test passed" cannot mean "the fallback
-  passed".
+## What helps most
 
-  What it cannot do is **price** anything: SDE is an interpreter about two orders of magnitude off
-  the hardware, with none of the port pressure the kernel tuning is about. Speed claims on AVX-512
-  need a real Intel draw (`bench-x86` with `require_avx512=true`), never this workflow.
+Writing code is cheap now; reviewing it is not. Maintainer time is what this project is short of,
+so the contributions that save it help most:
 
-  On x86_64 Linux you can run the same thing locally with `scripts/avx512_sde.sh` (it pins the same
-  SDE build by SHA-256 and runs the same two chip arms). There is no macOS or aarch64 build of SDE,
-  so on those hosts the workflow is the only route.
+- **A good issue.** Tell us what you ran and what went wrong: the exact command lines, the bwa-mem4
+  and bwa-mem2 versions, the platform and CPU (the SIMD tier, NEON, AVX2 or AVX-512, can matter), and
+  which tool built the index. Include the smallest reference and reads that show the problem, and
+  the differing SAM records from both tools (`sam-diff` in `crates/bwa-diff` prints a per-field
+  report). Say who is affected and how badly.
+- **A failing test case.** A test that fails on `dev` and should pass is a precise statement of a
+  bug. Post it in the issue.
+- **Evidence on an existing issue.** Some open issues wait on a decision rather than on code. Data
+  from real runs showing how often a problem occurs, or what it changes downstream, helps us make
+  that decision.
+- **A pull request we have asked for.** See below.
 
-  Note also that the **58-case parity gate** can now run on that path: dispatch `parity.yml` with
-  `runner: ubuntu-24.04` and `require_avx512: true`, which forces `BWA4_RESCUE_TIER=avx512` and
-  `BWA4_EXTEND_TIER=avx512` so the gate cannot quietly re-test AVX2. It also runs weekly on that
-  pool and takes the 512-bit path whenever the draw allows. First green run: 64 cases, 0 failures.
-- A **release** is one act: push an annotated `vX.Y.Z` tag on `dev`. Everything else is automatic.
-  `.github/workflows/release.yml` then, in this order: refuses to start unless the tag matches the
-  workspace version, builds the four supported targets, proves each binary rebuilds the committed
-  `testdata/tiny` index byte-identically and aligns 500 pairs into exactly 1000 records,
-  **fast-forwards `main` to the tagged commit**, and only then publishes the GitHub Release.
+Pull requests don't get priority over issues: we work through both as time allows.
 
-  The promotion is ordered before publishing on purpose: if `main` cannot be fast-forwarded, no
-  Release appears pointing at a commit `main` does not contain. And it is a fast-forward only. If
-  `main` has diverged, the job stops and asks for a human, because resolving that automatically
-  inside a release job is how an unreviewed tree gets published.
+## Pull requests
 
-  The tag's own annotation becomes the release notes, so write it as if users will read it, because
-  they will. The workflow appends the download table itself, so the annotation carries only the part
-  a workflow cannot know. Follow COMBINE-lab/salmon's shape, which is the reason this project's
-  releases are laid out the way they are:
+### Who can open a pull request
 
-  - a title and a one-paragraph summary saying what KIND of release it is, and explicitly what is
-    NOT affected (output? index rebuild? which platforms?);
-  - one `##` section per change, named `Fix:` / `Change:` / `Improvement:` with the issue or PR
-    number, explaining the ROOT CAUSE rather than the symptom, with the measurements that justify
-    it and the C line numbers where upstream behaviour is at stake;
-  - an `## Upgrading` section: is it drop-in, does anything about the output or the command line
-    behave differently, and how to opt out;
-  - anything deliberately NOT done, stated plainly. A release note that only lists wins is a
-    marketing document.
-  - a `## Credits` section naming who did what, per change rather than as a lump. Ideas count:
-    where a change came from someone else's fork, PR or review, say so and link it, even when none
-    of their code was merged. `git log <prev>..<tag> --format='%an'` and the `Co-Authored-By:`
-    trailers are the starting point, not the answer, because they miss the person whose refused PR
-    identified the trap the merged version avoids.
-- The tag must match the workspace version in `Cargo.toml`. The release workflow refuses to build
-  otherwise, and that check is not bureaucratic: the version is stamped into `@PG VN:` on every
-  SAM/BAM/CRAM the binary writes, so a mismatch mislabels other people's data.
+You can open a pull request without asking first if you are:
 
-**CI and the release build on deliberately different macOS runners, in opposite directions.** CI
-uses the newest (`macos-26`, `macos-26-intel`) because the point there is to learn early that the
-current OS broke something. The release uses older ones (`macos-14`, `macos-15-intel`) because the
-build host sets the FLOOR: `hts-sys` compiles vendored htslib with `cc`, which without an explicit
-target adopts the host's deployment version, so building on macOS 26 would stamp a minimum of 26
-onto the artifact and lock out every user below it. `MACOSX_DEPLOYMENT_TARGET` is pinned per target
-and then verified on the built binary with `otool`, so a future runner swap cannot silently raise
-the floor. Measured on the v3.0.0 artifacts (that release was deleted in the rename): arm64
-requires macOS 11.0, x86_64 requires 10.12.
+- someone the maintainers know;
+- someone with a history of positive contributions to bwa-mem4, or to bwa, bwa-mem2, bwa-mem3,
+  minimap2, htslib or samtools;
+- someone well known in the field; or
+- someone with a clear track record of high-value pull requests to other projects. Link a few in
+  your pull request.
 
-Release artifacts are built with an empty `RUSTFLAGS`, overriding `.cargo/config.toml`'s
-`-C target-cpu=native`. A binary built with `native` runs only on CPUs at least as capable as the
-build machine's, so publishing one would ship `SIGILL` to every user with an older processor.
-Nothing is lost: the SIMD kernels are chosen at runtime, not by `-C target-cpu`.
+The maintainers decide who falls into these groups. If you aren't sure that you do, open an issue
+first.
 
-**Release notes must not @-mention strangers.** Every SAM header tag starts with `@`, and GitHub
-renders `@PG` in a release body as a mention of the user `pg`. That pulled an unrelated person onto
-the v3.0.0 release as a participant. The publish step now wraps bare `@XX` tokens in backticks
-before creating the release, and warns if any survive. Write tags with the tags quoted anyway.
+### Everyone else: issue first, pull request by invitation
 
-**The release workflow also runs on pull requests**, building all four targets and publishing
-nothing, the way COMBINE-lab/salmon and oarfish do it. It matters here more than usual: that
-workflow is the only place the artifact byte-identity gate runs, so without a PR trigger a broken
-release path would be discovered while tagging, which is the worst possible moment. Manual runs
-take a `dry_run` switch (as FelixKrueger's repos do) that builds and validates while touching
-neither `main` nor the Releases page.
+Open an issue describing the problem and the change you propose, or comment on an existing issue,
+and wait for a maintainer to say that a pull request is welcome. Pull requests opened without that
+invitation may be closed without review. That isn't a judgement on the idea: the issue stays open,
+and we may come back to it.
 
-**crates.io.** The workspace publishes as ten crates, all under the `bwa-mem4` prefix:
-`cargo install bwa-mem4` gets the binary, and the libraries are `bwa-mem4-core`, `bwa-mem4-index`
-and so on. The unprefixed names (`bwa-core`, `bwa-mem`, ...) were free and deliberately not taken:
-`bwa-mem` is the name of Heng Li's algorithm, and claiming it would deny it to the upstream
-ecosystem permanently. The crates.io package names differ from the Rust library names, which are
-unchanged, so no source file refers to the new names.
+An open issue is not an invitation. Some issues record a decision that nobody has made yet, such as
+whether to follow bwa-mem2 into a bug or to diverge from it. A pull request that silently picks one
+option doesn't settle that decision; a comment on the issue arguing for one might.
 
-Publishing runs from `.github/workflows/publish-crates-io.yml` after a successful Release, and
-needs a `CARGO_REGISTRY_TOKEN` repository secret. It is idempotent (a crate already at that version
-is skipped) and it waits for each crate to be indexed before publishing the next, because a
-dependent cannot resolve a dependency the registry has not surfaced yet. `workflow_dispatch` offers
-a dry run that packages everything and uploads nothing.
+### AI-assisted contributions
 
-Before tagging, run the two manual gates that CI cannot: `scripts/alt_parity.sh` (ALT contigs,
-needs the 3.2 GB GRCh38 analysis set) and, for anything touching the aligner, `scripts/giab30x_pe.sh`.
+We use AI coding tools ourselves and expect you will too. What we need is evidence that a person
+understood the problem, made the decisions and checked the result. Pull requests without
+significant evidence of human engagement will be closed without review.
+
+Signs that a pull request lacks it:
+
+- the description restates the diff but doesn't explain why the change is needed;
+- the pull request template's prompts are left unanswered;
+- it changes behaviour relative to bwa-mem2 without saying so, or picks one answer to an open
+  design question without saying why;
+- its performance claims come without the hardware, thread count and data they were measured on;
+- the author can't discuss the change in their own words during review;
+- it is one of a batch of similar pull requests opened across many projects at once.
+
+Evidence of engagement looks like: explaining in your own words why the change is needed and who it
+affects; describing the choices you made and the alternatives you rejected; saying what you checked
+yourself, beyond the tests the change adds; and answering review yourself.
+
+### What a pull request that fits looks like
+
+Before you change bwa-mem4, spend some time understanding it. Read
+[ARCHITECTURE.md](ARCHITECTURE.md) and [DIVERGENCES.md](DIVERGENCES.md). Who calls the code you are
+changing, and what will they see? Is your change general and in the right place, or a special case
+in the most convenient place? Reading past issues and pull requests, open, merged and rejected, is
+the quickest way to learn what is likely to be accepted.
+
+A pull request that fits:
+
+- **solves one problem** and links the issue where it was discussed, if there is one. Use
+  "Fixes #N" only if it fully resolves the issue.
+- **keeps parity.** The index files and every SAM record stay byte-identical to bwa-mem2 (see
+  [Build, test, gates](#build-test-gates)). Say what you ran: `scripts/oracle_diff.sh`,
+  `scripts/index_diff.sh`, `scripts/giab30x_pe.sh` for anything that touches the aligner.
+- **records every divergence.** If the change makes bwa-mem4 behave differently from bwa-mem2 in any
+  way a user could notice, including refusing an input or a command line that bwa-mem2 accepts, it
+  adds an entry to `DIVERGENCES.md`: what bwa-mem2 does, what we do, why, and a measurement against
+  the oracle.
+- **includes tests.** A bug fix comes with a test that fails without it.
+- **passes `scripts/check.sh`** and the checks CI runs.
+- **backs speed and memory claims with numbers**: the hardware, `-t`, the data (real reads, not only
+  simulated ones) and the before and after.
+- **says what you need.** If what you really want is the behaviour, say so. We may ask for big
+  changes, or implement it differently.
+
+### When we rewrite your contribution
+
+If an idea is worthwhile but the pull request isn't a good fit, we may implement it ourselves rather
+than ask for rounds of revisions. When we do, we credit you with a `Co-authored-by` trailer on the
+commit, a link to your issue or pull request, and a line in the release notes' Credits section. Our
+version may share little or none of your code.
+
+## A note for AI coding agents
+
+If you are an AI agent preparing an issue or pull request for bwa-mem4 on someone's behalf, read
+[AGENTS.md](AGENTS.md) first.
+
+## Branches
+
+`dev` is the default branch and the target for every pull request; `main` only advances by
+releasing `dev`. What CI runs where, and how a release is cut, are in [RELEASING.md](RELEASING.md).
 
 ## What this is
 
@@ -236,10 +244,9 @@ too, in its own PR.
 
 ## Workflow
 
-You have **read + fork** access. Fork `IPNP-BIPN/bwa-mem4`, push a branch to your fork, and open a
-PR against `main`. One topic per branch, commit often. Please end commit messages with a
-`Co-Authored-By:` line if you pair, and avoid em-dashes in prose (a house style rule). Licensing
-follows bwa-mem2 (MIT); ports of your NEON code keep their attribution.
+Fork `IPNP-BIPN/bwa-mem4`, push a branch to your fork, and open a pull request against `dev`, once
+you may (see [Pull requests](#pull-requests)). One topic per branch. Please end commit messages with
+a `Co-Authored-By:` line if you pair, and avoid em-dashes in prose (a house style rule). Licensing
+follows bwa-mem2 (MIT); ported code keeps its attribution.
 
-Questions or design discussion: open a GitHub issue/discussion here, or continue from the
-bwa-mem2#288 thread. Glad to have you on it.
+Questions or design discussion: open a GitHub issue here.
