@@ -4,6 +4,9 @@
 //! fields hold the values the region was built with: `secondary` is -1, `alt_sc` is 0 and
 //! `secondary_all` is -1 (extension) or 0 (mate rescue). `re` is kept as its distance from `rb`.
 //! The batch holds every region over that span, so the 16 bytes are peak RSS.
+//!
+//! A list is held in a 40-byte form ([`NarrowReg`]) when every region of it fits one, which is
+//! every list of short reads at default options, and in the 64-byte one otherwise.
 
 use bwa_mem::MemAlnReg;
 
@@ -84,13 +87,111 @@ impl PackedReg {
     }
 }
 
-/// One read's regions packed into an exact-size list.
-pub(super) fn pack_list(v: Vec<MemAlnReg>) -> Vec<PackedReg> {
-    v.iter().map(PackedReg::pack).collect()
+/// A [`PackedReg`] in 40 bytes: `rb` in 40 bits (below `2 * l_pac`), `csub` and `frac_rep` in 32,
+/// the rest in 16. Lossless; a region that does not fit is held as a [`PackedReg`].
+#[derive(Clone)]
+pub(super) struct NarrowReg {
+    rb_lo: u32,
+    csub: i32,
+    frac_rep: f32,
+    span: i16,
+    qb: i16,
+    qe: i16,
+    rid: i16,
+    score: i16,
+    truesc: i16,
+    sub: i16,
+    sub_n: i16,
+    seedcov: i16,
+    seedlen0: i16,
+    w: i16,
+    alt_bw: u16,
+    rb_hi: u8,
+    /// bit 0 `is_alt`, bit 1 `sa_zero`.
+    flags: u8,
 }
 
-pub(super) fn unpack_list(v: &[PackedReg]) -> Vec<MemAlnReg> {
-    v.iter().map(PackedReg::unpack).collect()
+const _: () = assert!(std::mem::size_of::<NarrowReg>() == 40);
+
+impl NarrowReg {
+    fn narrow(p: &PackedReg) -> Option<Self> {
+        let h = |x: i32| i16::try_from(x).ok();
+        Some(NarrowReg {
+            rb_lo: p.rb as u32,
+            csub: p.csub,
+            frac_rep: p.frac_rep,
+            span: h(p.span)?,
+            qb: h(p.qb)?,
+            qe: h(p.qe)?,
+            rid: h(p.rid)?,
+            score: h(p.score)?,
+            truesc: h(p.truesc)?,
+            sub: h(p.sub)?,
+            sub_n: h(p.sub_n)?,
+            seedcov: h(p.seedcov)?,
+            seedlen0: h(p.seedlen0)?,
+            w: h(p.w)?,
+            alt_bw: p.alt_bw,
+            rb_hi: u8::try_from(u64::try_from(p.rb).ok()? >> 32).ok()?,
+            flags: u8::from(p.is_alt) | u8::from(p.sa_zero) << 1,
+        })
+    }
+
+    fn widen(&self) -> PackedReg {
+        let w = i32::from;
+        PackedReg {
+            rb: i64::from(self.rb_hi) << 32 | i64::from(self.rb_lo),
+            span: w(self.span),
+            qb: w(self.qb),
+            qe: w(self.qe),
+            rid: w(self.rid),
+            score: w(self.score),
+            truesc: w(self.truesc),
+            sub: w(self.sub),
+            csub: self.csub,
+            sub_n: w(self.sub_n),
+            seedcov: w(self.seedcov),
+            seedlen0: w(self.seedlen0),
+            w: w(self.w),
+            frac_rep: self.frac_rep,
+            alt_bw: self.alt_bw,
+            is_alt: self.flags & 1 != 0,
+            sa_zero: self.flags & 2 != 0,
+        }
+    }
+}
+
+/// One read's regions at rest, in an exact-size block: narrow when every region fits.
+pub(super) enum PackedList {
+    Narrow(Box<[NarrowReg]>),
+    Wide(Box<[PackedReg]>),
+}
+
+impl Default for PackedList {
+    fn default() -> Self {
+        PackedList::Narrow(Box::default())
+    }
+}
+
+/// One read's regions packed into an exact-size list.
+pub(super) fn pack_list(v: Vec<MemAlnReg>) -> PackedList {
+    // Filled in place, not collected through `Option`: that grows by doubling, and mimalloc keeps
+    // a block shrunk by less than half, so the list would not be exact.
+    let mut narrow = Vec::with_capacity(v.len());
+    for r in &v {
+        match NarrowReg::narrow(&PackedReg::pack(r)) {
+            Some(n) => narrow.push(n),
+            None => return PackedList::Wide(v.iter().map(PackedReg::pack).collect()),
+        }
+    }
+    PackedList::Narrow(narrow.into_boxed_slice())
+}
+
+pub(super) fn unpack_list(v: &PackedList) -> Vec<MemAlnReg> {
+    match v {
+        PackedList::Narrow(v) => v.iter().map(|n| n.widen().unpack()).collect(),
+        PackedList::Wide(v) => v.iter().map(PackedReg::unpack).collect(),
+    }
 }
 
 #[cfg(test)]
@@ -123,6 +224,68 @@ mod tests {
             };
             let u = PackedReg::pack(&r).unpack();
             assert_eq!(format!("{u:?}"), format!("{r:?}"));
+            // Both list forms: this one fits the narrow form, and one out-of-range field of one
+            // region moves its whole list to the wide one.
+            let mut big = r.clone();
+            big.seedlen0 = 40_000;
+            for (list, narrow) in [
+                (vec![r.clone(), r.clone()], true),
+                (vec![r.clone(), big], false),
+            ] {
+                let p = pack_list(list.clone());
+                assert_eq!(matches!(p, PackedList::Narrow(_)), narrow);
+                assert_eq!(format!("{:?}", unpack_list(&p)), format!("{list:?}"));
+            }
+        }
+    }
+
+    #[test]
+    fn every_field_out_of_range_falls_back() {
+        let r = PackedReg::pack(&MemAlnReg {
+            rb: (1 << 40) - 1,
+            re: (1 << 40) + 32_766,
+            qb: -32_768,
+            qe: 32_767,
+            rid: -1,
+            score: 32_767,
+            truesc: -32_768,
+            sub: 1,
+            csub: i32::MIN,
+            sub_n: 2,
+            seedcov: 3,
+            seedlen0: 4,
+            secondary: -1,
+            secondary_all: 0,
+            w: 5,
+            frac_rep: 1.5,
+            is_alt: true,
+            alt_sc: 0,
+            alt_bw: u16::MAX,
+        });
+        let n = NarrowReg::narrow(&r).expect("the edges fit");
+        assert_eq!(
+            format!("{:?}", n.widen().unpack()),
+            format!("{:?}", r.unpack())
+        );
+        let bump: [fn(&mut PackedReg); 13] = [
+            |p| p.rb += 1,
+            |p| p.rb = -1,
+            |p| p.span = 32_768,
+            |p| p.qb = -32_769,
+            |p| p.qe = 32_768,
+            |p| p.rid = 32_768,
+            |p| p.score = 32_768,
+            |p| p.truesc = -32_769,
+            |p| p.sub = 32_768,
+            |p| p.sub_n = 32_768,
+            |p| p.seedcov = 32_768,
+            |p| p.seedlen0 = 32_768,
+            |p| p.w = 32_768,
+        ];
+        for b in bump {
+            let mut p = r.clone();
+            b(&mut p);
+            assert!(NarrowReg::narrow(&p).is_none());
         }
     }
 

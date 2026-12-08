@@ -2422,7 +2422,7 @@ fn meth_index_prefixes(prefix: &Path) -> (PathBuf, PathBuf) {
 
 mod alt_output;
 mod packed_reg;
-use packed_reg::{pack_list, unpack_list, PackedReg};
+use packed_reg::{pack_list, unpack_list, PackedList};
 
 fn index_sibling(prefix: &Path, ext: &str) -> PathBuf {
     let mut path = prefix.as_os_str().to_owned();
@@ -4031,9 +4031,9 @@ fn run_pe(
         // ---- De-interleave each mate's regions by sequential moves (no content copy) ----
         // Invariant: the two `next()` calls take mate 1's and mate 2's regions of the SAME pair;
         // each `unwrap` is sound because the list holds exactly `2 * batch.len()` items.
-        // Held packed (`PackedReg`, 64 bytes a region) to the end of the batch; each stage below
+        // Held packed (`PackedList`, 40 or 64 bytes a region) to the end of the batch; each stage below
         // unpacks the slice it works on.
-        let mut paired: Vec<(Vec<PackedReg>, Vec<PackedReg>)> =
+        let mut paired: Vec<(PackedList, PackedList)> =
             stage_time::measure(Stage::Deinterleave, || {
                 let mut regs_iter = regs_all.into_iter();
                 (0..batch.len())
@@ -4048,7 +4048,7 @@ fn run_pe(
                 .par_iter_mut()
                 .zip(batch.par_iter())
                 .map_init(Vec::new, |codes, ((r1, r2), (rec1, rec2))| {
-                    let mut end = |rec: &Record, packed: &mut Vec<PackedReg>| {
+                    let mut end = |rec: &Record, packed: &mut PackedList| {
                         codes.clear();
                         rec.codes_into(codes);
                         let mut regs = unpack_list(packed);
@@ -4070,10 +4070,10 @@ fn run_pe(
         // consecutive pairs of entries as the two ends of one pair.
         // Charged to `dedup_prep`, the row that used to move every pair into one struct with its
         // records: the stages below zip `batch` with `paired` instead.
-        let regs_ref: Vec<&[PackedReg]> = stage_time::measure(Stage::DedupPrep, || {
+        let regs_ref: Vec<&PackedList> = stage_time::measure(Stage::DedupPrep, || {
             paired
                 .iter()
-                .flat_map(|(regs1, regs2)| [regs1.as_slice(), regs2.as_slice()])
+                .flat_map(|(regs1, regs2)| [regs1, regs2])
                 .collect()
         });
         // The insert-size model in force for THIS batch: the four orientations' mean, std and the
@@ -4453,7 +4453,7 @@ fn rescue_chunk(
     opt: &MemOpt,
     pes: &[PeStat; 4],
     recs: &[(Record, Record)],
-    regs: &mut [(Vec<PackedReg>, Vec<PackedReg>)],
+    regs: &mut [(PackedList, PackedList)],
 ) -> Vec<PendS2> {
     let mut pend = Vec::new();
     // Far above the 256 pairs the kernel needs to fill its lanes; small enough that a worker's
