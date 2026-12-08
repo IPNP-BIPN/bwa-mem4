@@ -3103,7 +3103,9 @@ fn batched_regs<T: Send>(
     // lockstep batch wide enough to hide FM-index latency (so very high `-t` trades the flat-RAM
     // property for lockstep width rather than the reverse), and we never chunk larger than one
     // per-worker share. Scheduling only -- the per-read regions do not depend on the chunk size.
-    const INFLIGHT_READS: usize = 16384; // total reads' intermediates resident at once, all workers
+    // 8192 (1024 reads a chunk at -t8): M4 Max -t8 500k pairs, peak RSS -104 MB vs 16384 for +0.4%
+    // wall; 4096 saved -119 MB for +0.9% wall. -t4 and below still hit MAX_CHUNK.
+    const INFLIGHT_READS: usize = 8192; // total reads' intermediates resident at once, all workers
     const MIN_CHUNK: usize = 512; // lockstep floor: enough reads in flight to hide FM latency
 
     // Ceiling per chunk whatever `-t`: a chunk's extension passes stream its regions and job bases
