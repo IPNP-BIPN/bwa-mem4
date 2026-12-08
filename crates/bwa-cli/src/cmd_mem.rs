@@ -2421,6 +2421,8 @@ fn meth_index_prefixes(prefix: &Path) -> (PathBuf, PathBuf) {
 }
 
 mod alt_output;
+mod packed_reg;
+use packed_reg::{pack_list, unpack_list, PackedReg};
 
 fn index_sibling(prefix: &Path, ext: &str) -> PathBuf {
     let mut path = prefix.as_os_str().to_owned();
@@ -2988,9 +2990,17 @@ fn run_inner(
         // Per-read alignments after dedup and before primary marking, also parallel to `batch`.
         let regs_all = stage_time::measure(Stage::Align, || {
             if opt.meth.is_some() {
-                meth_regs(&fm, &bns, &opt, &all_reads, false)
+                meth_regs(&fm, &bns, &opt, &all_reads, false, exact_list)
             } else {
-                batched_regs(&fm, &bns, &opt, &all_reads, dump_regs_enabled(), None)
+                batched_regs(
+                    &fm,
+                    &bns,
+                    &opt,
+                    &all_reads,
+                    dump_regs_enabled(),
+                    None,
+                    exact_list,
+                )
             }
         });
         drop(all_reads);
@@ -3064,19 +3074,22 @@ fn run_inner(
 ///   codes into one buffer of its own, so no copy of the batch's bases is ever whole.
 /// - `leave_undeduped`: return the regions before dedup, so the caller owes that too. For
 ///   `BWA4_DUMP_REGS`, whose single-end dump prints both sides of it.
+/// - `keep`: the form a read's final list is held in until the batch ends ([`exact_list`], or
+///   paired-end's [`packed_reg::pack_list`]), made chunk by chunk so no other form is ever whole.
 ///
 /// # Returns
 ///
-/// One `Vec<MemAlnReg>` per entry of `reads`, in the same order. These are deduped, stamped and
+/// One `keep(regions)` per entry of `reads`, in the same order. These are deduped, stamped and
 /// unmarked: the caller still owes `mem_mark_primary_se`.
-fn batched_regs(
+fn batched_regs<T: Send>(
     fm: &FmIndex,
     bns: &BntSeq,
     opt: &MemOpt,
     reads: &[&Record],
     leave_undeduped: bool,
     meth: Option<bool>,
-) -> Vec<Vec<MemAlnReg>> {
+    keep: fn(Vec<MemAlnReg>) -> T,
+) -> Vec<T> {
     // One chunk per worker, so every thread gets a slice big enough to fill the SIMD lanes.
     // Size of the rayon pool, i.e. effectively `-t`. Clamped so the division below cannot divide
     // by zero.
@@ -3119,7 +3132,7 @@ fn batched_regs(
                         &flat[at - r.seq_len()..at]
                     })
                     .collect();
-                let mut regs = match meth {
+                let regs = match meth {
                     None => align_reads_batched(fm, bns, opt, &codes, &NeonBackend),
                     // `--meth`: seed the chunk's converted copies, align the reads themselves.
                     Some(ot) => {
@@ -3143,31 +3156,40 @@ fn batched_regs(
                 // pure per read, so WHERE it runs cannot move a byte, and it decides how much of
                 // a batch stays resident: GIAB reads leave align with ~13 regions each, 96 bytes
                 // apiece, and most die here. Held to the end of the batch they were the largest
-                // live item in the run. Any list with slack is copied into an exact one:
+                // live item in the run. Each list is copied into an exact one (`keep`):
                 // `shrink_to_fit` is a realloc, and mimalloc's realloc keeps the old block when
                 // the new size is at least half of it, so a list losing a few slots shrank on
                 // paper only. With the copy after rescue too (`rescue_chunk`), M4 Max -t8 500k
                 // GIAB pairs: peak RSS -135 MB, wall unchanged (two rotated sweeps). A shrink
                 // on every read once cost 0.9% wall on EPYC 9V45, on an older tree; not re-run.
-                if !leave_undeduped {
-                    for (r, codes) in regs.iter_mut().zip(&codes) {
-                        let mut kept = mem_sort_dedup_patch(fm, opt, codes, std::mem::take(r));
+                if leave_undeduped {
+                    return regs.into_iter().map(keep).collect::<Vec<T>>();
+                }
+                regs.into_iter()
+                    .zip(&codes)
+                    .map(|(r, codes)| {
+                        let mut kept = mem_sort_dedup_patch(fm, opt, codes, r);
                         // `bwamem.cpp:1161`: re-stamp is_alt from each region's own contig, after
                         // the dedup and before any primary marking reads it.
                         bwa_mem::stamp_is_alt(bns, &mut kept);
-                        if kept.capacity() > kept.len() {
-                            kept = kept.to_vec();
-                        }
-                        *r = kept;
-                    }
-                }
-                regs
+                        keep(kept)
+                    })
+                    .collect()
             })
         })
         .into_iter()
         .flatten()
         .collect()
     })
+}
+
+/// A read's regions in an exact-size block: the single-end form of [`batched_regs`]'s `keep`.
+fn exact_list(v: Vec<MemAlnReg>) -> Vec<MemAlnReg> {
+    if v.capacity() > v.len() {
+        v.to_vec()
+    } else {
+        v
+    }
 }
 
 /// `--alt-project` and `--alt-project-exclude-bed`, refused before the index loads where the fork
@@ -3360,24 +3382,25 @@ fn load_meth_index(
 /// The regions of a `--meth` batch, deduped: the batched aligner run once per chemistry, each
 /// with its own matrix (`MethOpt::mats`). `paired`: `reads` interleaves read 1 (C->T) and read 2
 /// (G->A); otherwise every read is read 1.
-fn meth_regs(
+fn meth_regs<T: Send>(
     fm: &FmIndex,
     bns: &BntSeq,
     opt: &MemOpt,
     reads: &[&Record],
     paired: bool,
-) -> Vec<Vec<MemAlnReg>> {
+    keep: fn(Vec<MemAlnReg>) -> T,
+) -> Vec<T> {
     let meth = opt.meth.as_ref().expect("meth_regs runs under --meth");
     let (ot1, ot2) = (meth.read_ot(0), meth.read_ot(1));
     let opt1 = bwa_mem::meth::read_opt(opt, ot1);
     if !paired {
-        return batched_regs(fm, bns, &opt1, reads, false, Some(ot1));
+        return batched_regs(fm, bns, &opt1, reads, false, Some(ot1), keep);
     }
     let r1: Vec<&Record> = reads.iter().step_by(2).copied().collect();
     let r2: Vec<&Record> = reads.iter().skip(1).step_by(2).copied().collect();
     let opt2 = bwa_mem::meth::read_opt(opt, ot2);
-    let a = batched_regs(fm, bns, &opt1, &r1, false, Some(ot1));
-    let b = batched_regs(fm, bns, &opt2, &r2, false, Some(ot2));
+    let a = batched_regs(fm, bns, &opt1, &r1, false, Some(ot1), keep);
+    let b = batched_regs(fm, bns, &opt2, &r2, false, Some(ot2), keep);
     a.into_iter().zip(b).flat_map(|(x, y)| [x, y]).collect()
 }
 
@@ -3998,9 +4021,9 @@ fn run_pe(
         // Deduped regions, in the same interleaved order as `all_reads`.
         let regs_all = stage_time::measure(Stage::Align, || {
             if opt.meth.is_some() {
-                meth_regs(fm, bns, opt, &all_reads, true)
+                meth_regs(fm, bns, opt, &all_reads, true, pack_list)
             } else {
-                batched_regs(fm, bns, opt, &all_reads, false, None)
+                batched_regs(fm, bns, opt, &all_reads, false, None, pack_list)
             }
         });
         drop(all_reads);
@@ -4008,7 +4031,9 @@ fn run_pe(
         // ---- De-interleave each mate's regions by sequential moves (no content copy) ----
         // Invariant: the two `next()` calls take mate 1's and mate 2's regions of the SAME pair;
         // each `unwrap` is sound because the list holds exactly `2 * batch.len()` items.
-        let mut paired: Vec<(Vec<MemAlnReg>, Vec<MemAlnReg>)> =
+        // Held packed (`PackedReg`, 64 bytes a region) to the end of the batch; each stage below
+        // unpacks the slice it works on.
+        let mut paired: Vec<(Vec<PackedReg>, Vec<PackedReg>)> =
             stage_time::measure(Stage::Deinterleave, || {
                 let mut regs_iter = regs_all.into_iter();
                 (0..batch.len())
@@ -4023,10 +4048,13 @@ fn run_pe(
                 .par_iter_mut()
                 .zip(batch.par_iter())
                 .map_init(Vec::new, |codes, ((r1, r2), (rec1, rec2))| {
-                    let mut end = |rec: &Record, regs: &mut Vec<MemAlnReg>| {
+                    let mut end = |rec: &Record, packed: &mut Vec<PackedReg>| {
                         codes.clear();
                         rec.codes_into(codes);
-                        bwa_mem::alt_lift::project_read(fm, bns, opt, codes, regs)
+                        let mut regs = unpack_list(packed);
+                        let oa = bwa_mem::alt_lift::project_read(fm, bns, opt, codes, &mut regs);
+                        *packed = pack_list(regs);
+                        oa
                     };
                     [end(rec1, r1), end(rec2, r2)]
                 })
@@ -4042,7 +4070,7 @@ fn run_pe(
         // consecutive pairs of entries as the two ends of one pair.
         // Charged to `dedup_prep`, the row that used to move every pair into one struct with its
         // records: the stages below zip `batch` with `paired` instead.
-        let regs_ref: Vec<&[MemAlnReg]> = stage_time::measure(Stage::DedupPrep, || {
+        let regs_ref: Vec<&[PackedReg]> = stage_time::measure(Stage::DedupPrep, || {
             paired
                 .iter()
                 .flat_map(|(regs1, regs2)| [regs1.as_slice(), regs2.as_slice()])
@@ -4059,7 +4087,20 @@ fn run_pe(
             None => stage_time::measure(Stage::Pestat, || {
                 let mut samples = regs_ref
                     .par_chunks(2 * 8192)
-                    .map(|reads| pestat_samples(opt, bns.l_pac, reads))
+                    .map(|reads| {
+                        // Unpacked 256 pairs at a time, so the copy stays small.
+                        let mut all = <[Vec<i64>; 4]>::default();
+                        for part in reads.chunks(512) {
+                            let regs: Vec<Vec<MemAlnReg>> =
+                                part.iter().map(|r| unpack_list(r)).collect();
+                            let regs: Vec<&[MemAlnReg]> = regs.iter().map(Vec::as_slice).collect();
+                            for (a, p) in all.iter_mut().zip(pestat_samples(opt, bns.l_pac, &regs))
+                            {
+                                a.extend(p);
+                            }
+                        }
+                        all
+                    })
                     .reduce(<[Vec<i64>; 4]>::default, |mut all, part| {
                         for (a, p) in all.iter_mut().zip(part) {
                             a.extend(p);
@@ -4070,6 +4111,8 @@ fn run_pe(
                 mem_pestat_from(samples)
             }),
         };
+        // Only pestat reads it; freed here, not at the end of the batch (2 x 16 B a pair).
+        drop(regs_ref);
 
         // Mate rescue, batched across the whole pair batch so the per-anchor insert-window SW fills
         // the SIMD lanes. Byte-identical to the per-pair rescue in `mem_sam_pe` (which is then told to
@@ -4161,10 +4204,12 @@ fn run_pe(
                     .fold_chunks(
                         SAM_CHUNK_PAIRS,
                         || (Vec::with_capacity(SAM_CHUNK_PAIRS * 1024), Vec::new(), Vec::new()),
-                        |(mut buf, mut codes, mut deferred), (pair_in_batch, ((rec1, rec2), (mut regs1, mut regs2)))| {
+                        |(mut buf, mut codes, mut deferred), (pair_in_batch, ((rec1, rec2), (p1, p2)))| {
                             // `move`: the pair is freed inside, so `BWA4_BARRIER_TIME` counts its
                             // frees as work, not as tail (1.5 points of the 3.7% tail at -t4).
                             stage_time::barrier::worker(move || {
+                                let (mut regs1, mut regs2) = (unpack_list(&p1), unpack_list(&p2));
+                                drop((p1, p2));
                                 // The two mates' per-record inputs, as [mate1, mate2] arrays because that is the
                                 // shape `mem_sam_pe` takes (it indexes them 0/1 throughout).
                                 let names = [rec1.name(), rec2.name()];
@@ -4408,17 +4453,25 @@ fn rescue_chunk(
     opt: &MemOpt,
     pes: &[PeStat; 4],
     recs: &[(Record, Record)],
-    regs: &mut [(Vec<MemAlnReg>, Vec<MemAlnReg>)],
+    regs: &mut [(Vec<PackedReg>, Vec<PackedReg>)],
 ) -> Vec<PendS2> {
     let mut pend = Vec::new();
     // Far above the 256 pairs the kernel needs to fill its lanes; small enough that a worker's
     // codes stay ~1 MB, where unpacking a whole chunk was ~5 MB a worker at the peak.
     const RESCUE_SLICE_PAIRS: usize = 4096;
     let mut codes = Vec::new();
-    for (recs, regs) in recs
+    for (recs, packed) in recs
         .chunks(RESCUE_SLICE_PAIRS)
         .zip(regs.chunks_mut(RESCUE_SLICE_PAIRS))
     {
+        // Each packed list is freed as it is unpacked, so the slice is never held in both forms.
+        let mut regs: Vec<(Vec<MemAlnReg>, Vec<MemAlnReg>)> = packed
+            .iter_mut()
+            .map(|(a0, a1)| {
+                let (a0, a1) = (std::mem::take(a0), std::mem::take(a1));
+                (unpack_list(&a0), unpack_list(&a1))
+            })
+            .collect();
         codes.clear();
         for (rec1, rec2) in recs {
             rec1.codes_into(&mut codes);
@@ -4436,14 +4489,9 @@ fn rescue_chunk(
             })
             .collect();
         batch_mate_rescue(fm, bns, opt, pes, &mut jobs, Some(&mut pend));
-        // Rescued hits grow lists by an eighth (`grow_one`); these regions live until emit, so
-        // trim them to exact blocks as `batched_regs` does after dedup.
-        for (a0, a1) in regs.iter_mut() {
-            for v in [a0, a1] {
-                if v.capacity() > v.len() {
-                    *v = v.to_vec();
-                }
-            }
+        // Back to the packed, exact blocks `batched_regs` left (rescued hits grew the lists).
+        for ((a0, a1), (p0, p1)) in regs.into_iter().zip(packed.iter_mut()) {
+            (*p0, *p1) = (pack_list(a0), pack_list(a1));
         }
     }
     pend
