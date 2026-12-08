@@ -4031,7 +4031,7 @@ fn run_pe(
         // ---- De-interleave each mate's regions by sequential moves (no content copy) ----
         // Invariant: the two `next()` calls take mate 1's and mate 2's regions of the SAME pair;
         // each `unwrap` is sound because the list holds exactly `2 * batch.len()` items.
-        // Held packed (`PackedList`, 40 or 64 bytes a region) to the end of the batch; each stage below
+        // Held packed (`PackedList`, 32, 40 or 64 bytes a region) to the end of the batch; each stage below
         // unpacks the slice it works on.
         let mut paired: Vec<(PackedList, PackedList)> =
             stage_time::measure(Stage::Deinterleave, || {

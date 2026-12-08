@@ -6,7 +6,9 @@
 //! The batch holds every region over that span, so the 16 bytes are peak RSS.
 //!
 //! A list is held in a 40-byte form ([`NarrowReg`]) when every region of it fits one, which is
-//! every list of short reads at default options, and in the 64-byte one otherwise.
+//! every list of short reads at default options, and in the 64-byte one otherwise. A narrow list
+//! whose regions share one `frac_rep` and carry no `alt_bw` drops both to 32 bytes ([`Reg32`]):
+//! every extension region of a read carries the read's one `frac_rep` and every rescued one 0.0.
 
 use bwa_mem::MemAlnReg;
 
@@ -161,8 +163,80 @@ impl NarrowReg {
     }
 }
 
+/// A [`NarrowReg`] in 32 bytes, without `frac_rep` and `alt_bw`: the list holds the one
+/// `frac_rep` of its extension regions, rescued regions (`sa_zero`) have 0.0, `alt_bw` is 0.
+#[derive(Clone)]
+pub(super) struct Reg32 {
+    rb_lo: u32,
+    csub: i32,
+    span: i16,
+    qb: i16,
+    qe: i16,
+    rid: i16,
+    score: i16,
+    truesc: i16,
+    sub: i16,
+    sub_n: i16,
+    seedcov: i16,
+    seedlen0: i16,
+    w: i16,
+    rb_hi: u8,
+    flags: u8,
+}
+
+const _: () = assert!(std::mem::size_of::<Reg32>() == 32);
+
+impl Reg32 {
+    fn from_narrow(n: NarrowReg) -> Self {
+        Reg32 {
+            rb_lo: n.rb_lo,
+            csub: n.csub,
+            span: n.span,
+            qb: n.qb,
+            qe: n.qe,
+            rid: n.rid,
+            score: n.score,
+            truesc: n.truesc,
+            sub: n.sub,
+            sub_n: n.sub_n,
+            seedcov: n.seedcov,
+            seedlen0: n.seedlen0,
+            w: n.w,
+            rb_hi: n.rb_hi,
+            flags: n.flags,
+        }
+    }
+
+    fn to_narrow(&self, frac: f32) -> NarrowReg {
+        NarrowReg {
+            rb_lo: self.rb_lo,
+            csub: self.csub,
+            frac_rep: if self.flags & 2 != 0 { 0.0 } else { frac },
+            span: self.span,
+            qb: self.qb,
+            qe: self.qe,
+            rid: self.rid,
+            score: self.score,
+            truesc: self.truesc,
+            sub: self.sub,
+            sub_n: self.sub_n,
+            seedcov: self.seedcov,
+            seedlen0: self.seedlen0,
+            w: self.w,
+            alt_bw: 0,
+            rb_hi: self.rb_hi,
+            flags: self.flags,
+        }
+    }
+}
+
 /// One read's regions at rest, in an exact-size block: narrow when every region fits.
 pub(super) enum PackedList {
+    /// `frac` is the `frac_rep` of every region not rescued.
+    Narrow32 {
+        frac: f32,
+        regs: Box<[Reg32]>,
+    },
     Narrow(Box<[NarrowReg]>),
     Wide(Box<[PackedReg]>),
 }
@@ -170,11 +244,14 @@ pub(super) enum PackedList {
 impl PackedList {
     pub(super) fn len(&self) -> usize {
         match self {
+            PackedList::Narrow32 { regs, .. } => regs.len(),
             PackedList::Narrow(v) => v.len(),
             PackedList::Wide(v) => v.len(),
         }
     }
 }
+
+const _: () = assert!(std::mem::size_of::<PackedList>() == 24);
 
 impl Default for PackedList {
     fn default() -> Self {
@@ -182,22 +259,52 @@ impl Default for PackedList {
     }
 }
 
-/// One read's regions packed into an exact-size list.
-pub(super) fn pack_list(v: Vec<MemAlnReg>) -> PackedList {
-    // Filled in place, not collected through `Option`: that grows by doubling, and mimalloc keeps
-    // a block shrunk by less than half, so the list would not be exact.
-    let mut narrow = Vec::with_capacity(v.len());
-    for r in &v {
-        match NarrowReg::narrow(&PackedReg::pack(r)) {
-            Some(n) => narrow.push(n),
-            None => return PackedList::Wide(v.iter().map(PackedReg::pack).collect()),
+/// The `frac_rep` a [`PackedList::Narrow32`] holds for `v`, when every region but the rescued
+/// ones (which must have +0.0) shares it bit for bit and no region has an `alt_bw`.
+fn shared_frac(v: &[MemAlnReg]) -> Option<f32> {
+    let mut frac = None;
+    for r in v {
+        let bits = r.frac_rep.to_bits();
+        let ok = if r.secondary_all == 0 {
+            bits == 0
+        } else {
+            *frac.get_or_insert(bits) == bits
+        };
+        if !ok || r.alt_bw != 0 {
+            return None;
         }
     }
-    PackedList::Narrow(narrow.into_boxed_slice())
+    Some(f32::from_bits(frac.unwrap_or(0)))
+}
+
+/// Every region of `v` narrowed and mapped by `f`, or `None` when one does not fit.
+fn narrow_all<T>(v: &[MemAlnReg], f: impl Fn(NarrowReg) -> T) -> Option<Box<[T]>> {
+    // Filled in place, not collected through `Option`: that grows by doubling, and mimalloc keeps
+    // a block shrunk by less than half, so the list would not be exact.
+    let mut out = Vec::with_capacity(v.len());
+    for r in v {
+        out.push(f(NarrowReg::narrow(&PackedReg::pack(r))?));
+    }
+    Some(out.into_boxed_slice())
+}
+
+/// One read's regions packed into an exact-size list.
+pub(super) fn pack_list(v: Vec<MemAlnReg>) -> PackedList {
+    let narrow = match shared_frac(&v) {
+        Some(frac) => {
+            narrow_all(&v, Reg32::from_narrow).map(|regs| PackedList::Narrow32 { frac, regs })
+        }
+        None => narrow_all(&v, |n| n).map(PackedList::Narrow),
+    };
+    narrow.unwrap_or_else(|| PackedList::Wide(v.iter().map(PackedReg::pack).collect()))
 }
 
 pub(super) fn unpack_list(v: &PackedList) -> Vec<MemAlnReg> {
     match v {
+        PackedList::Narrow32 { frac, regs } => regs
+            .iter()
+            .map(|n| n.to_narrow(*frac).widen().unpack())
+            .collect(),
         PackedList::Narrow(v) => v.iter().map(|n| n.widen().unpack()).collect(),
         PackedList::Wide(v) => v.iter().map(PackedReg::unpack).collect(),
     }
@@ -245,6 +352,73 @@ mod tests {
                 assert_eq!(matches!(p, PackedList::Narrow(_)), narrow);
                 assert_eq!(format!("{:?}", unpack_list(&p)), format!("{list:?}"));
             }
+        }
+    }
+
+    #[test]
+    fn narrow32_only_for_one_frac_and_no_alt_bw() {
+        let ext = MemAlnReg {
+            rb: 6_000_000_000,
+            re: 6_000_000_151,
+            qb: 3,
+            qe: 148,
+            rid: 21,
+            score: 140,
+            truesc: 139,
+            sub: 7,
+            csub: -5,
+            sub_n: 2,
+            seedcov: 99,
+            seedlen0: 41,
+            secondary: -1,
+            secondary_all: -1,
+            w: 100,
+            frac_rep: 0.25,
+            is_alt: true,
+            alt_sc: 0,
+            alt_bw: 0,
+        };
+        let res = MemAlnReg {
+            secondary_all: 0,
+            frac_rep: 0.0,
+            is_alt: false,
+            truesc: 0,
+            ..ext.clone()
+        };
+        let with = |f: fn(&mut MemAlnReg)| {
+            let mut r = ext.clone();
+            f(&mut r);
+            r
+        };
+        let neg = |f: f32| MemAlnReg {
+            frac_rep: f,
+            ..res.clone()
+        };
+        let big = with(|r| r.seedlen0 = 40_000);
+        let cases: [(Vec<MemAlnReg>, u8); 9] = [
+            (vec![], 32),
+            (vec![ext.clone(), res.clone(), ext.clone()], 32),
+            (vec![res.clone(), res.clone()], 32),
+            (vec![with(|r| r.frac_rep = -0.0), res.clone()], 32),
+            (vec![ext.clone(), with(|r| r.frac_rep = 0.5)], 40),
+            (vec![ext.clone(), neg(-0.0)], 40),
+            (vec![ext.clone(), neg(0.25)], 40),
+            // An `--alt-project` lifted region carries its source's `alt_bw`.
+            (vec![ext.clone(), with(|r| r.alt_bw = 3)], 40),
+            (vec![ext.clone(), big], 64),
+        ];
+        for (list, form) in cases {
+            let p = pack_list(list.clone());
+            let got = match p {
+                PackedList::Narrow32 { .. } => 32,
+                PackedList::Narrow(_) => 40,
+                PackedList::Wide(_) => 64,
+            };
+            assert_eq!(got, form, "{list:?}");
+            let u = unpack_list(&p);
+            assert_eq!(format!("{u:?}"), format!("{list:?}"));
+            let bits = |l: &[MemAlnReg]| l.iter().map(|r| r.frac_rep.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&u), bits(&list));
         }
     }
 
