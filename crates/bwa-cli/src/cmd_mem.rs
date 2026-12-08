@@ -4443,7 +4443,8 @@ fn emit_resolved(
     }
 }
 
-/// Mate rescue over one chunk of pairs, `RESCUE_SLICE_PAIRS` at a time: the slice's bases are
+/// Mate rescue over one chunk of pairs, a slice of at most `RESCUE_SLICE_PAIRS` pairs and about
+/// `RESCUE_SLICE_REGIONS` regions at a time: the slice's bases are
 /// unpacked into one buffer and rescued, and the buffer is reused for the next slice. The rescue
 /// result does not depend on how the pairs are grouped (see [`rescue_pairs_per_chunk`]). Returns
 /// the chunk's pending `csub` jobs ([`lazy_csub`]).
@@ -4456,14 +4457,21 @@ fn rescue_chunk(
     regs: &mut [(PackedList, PackedList)],
 ) -> Vec<PendS2> {
     let mut pend = Vec::new();
-    // Far above the 256 pairs the kernel needs to fill its lanes; small enough that a worker's
-    // codes stay ~1 MB, where unpacking a whole chunk was ~5 MB a worker at the peak.
-    const RESCUE_SLICE_PAIRS: usize = 4096;
+    let (max_pairs, max_regs) =
+        rescue_slice_override().unwrap_or((RESCUE_SLICE_PAIRS, RESCUE_SLICE_REGIONS));
     let mut codes = Vec::new();
-    for (recs, packed) in recs
-        .chunks(RESCUE_SLICE_PAIRS)
-        .zip(regs.chunks_mut(RESCUE_SLICE_PAIRS))
-    {
+    let (mut all_recs, mut all_regs) = (recs, regs);
+    while !all_recs.is_empty() {
+        // A slice closes at `max_pairs` pairs or once it holds `max_regs` regions (at least one pair).
+        let mut n = 0;
+        let mut nregs = 0;
+        while n < all_recs.len().min(max_pairs) && (n == 0 || nregs < max_regs) {
+            nregs += all_regs[n].0.len() + all_regs[n].1.len();
+            n += 1;
+        }
+        let (recs, more_recs) = all_recs.split_at(n);
+        let (packed, more_regs) = std::mem::take(&mut all_regs).split_at_mut(n);
+        (all_recs, all_regs) = (more_recs, more_regs);
         // Each packed list is freed as it is unpacked, so the slice is never held in both forms.
         let mut regs: Vec<(Vec<MemAlnReg>, Vec<MemAlnReg>)> = packed
             .iter_mut()
@@ -4590,6 +4598,28 @@ fn rescue_pairs_per_chunk(n_pairs: usize) -> usize {
     n_pairs
         .div_ceil(workers * CHUNKS_PER_WORKER)
         .max(RESCUE_MIN_PAIRS_PER_CHUNK)
+}
+
+/// Pairs a [`rescue_chunk`] slice holds at most: far above the 256 pairs the kernel needs to fill
+/// its lanes; small enough that a worker's codes stay ~1 MB.
+const RESCUE_SLICE_PAIRS: usize = 4096;
+/// Regions at which a [`rescue_chunk`] slice closes early (~340 pairs at main's ~12 a read): the
+/// slice's unpacked 80 B lists and rescue scratch are the batch's live peak. Swept on GRCh38, 500k
+/// pairs, -t8: peak RSS vs no cap -41 MB at 8192, -25 MB at 16384, ~0 at 32768; output identical.
+const RESCUE_SLICE_REGIONS: usize = 8192;
+
+/// `BWA4_RESCUE_SLICE=<pairs>[,<regions>]`: [`rescue_chunk`]'s slice bounds, for measurement.
+fn rescue_slice_override() -> Option<(usize, usize)> {
+    static N: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let v = std::env::var("BWA4_RESCUE_SLICE").ok()?;
+        let mut it = v
+            .split(',')
+            .map(|x| x.parse::<usize>().ok().filter(|&n| n > 0));
+        let pairs = it.next()??;
+        let regs = it.next().unwrap_or(Some(RESCUE_SLICE_REGIONS))?;
+        Some((pairs, regs))
+    })
 }
 
 /// `BWA4_RESCUE_PAIRS_PER_CHUNK`, the measurement override for [`rescue_pairs_per_chunk`]. Read once

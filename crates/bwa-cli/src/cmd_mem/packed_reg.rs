@@ -167,6 +167,15 @@ pub(super) enum PackedList {
     Wide(Box<[PackedReg]>),
 }
 
+impl PackedList {
+    pub(super) fn len(&self) -> usize {
+        match self {
+            PackedList::Narrow(v) => v.len(),
+            PackedList::Wide(v) => v.len(),
+        }
+    }
+}
+
 impl Default for PackedList {
     fn default() -> Self {
         PackedList::Narrow(Box::default())
