@@ -72,12 +72,10 @@ anyhow = "1"
 # target is a real constraint rather than a theoretical one. xz-compressed FASTQ
 # stays available through the `xz-input` feature, which is on by default, so the
 # binary is unchanged and only an embedder that turns default features off gives
-# it up.
-needletail = { version = "0.6", default-features = false, features = [
-    "flate2",
-    "bzip2",
-    "zstd",
-] }
+# it up. bzip2 and zstd are off for the same kind of reason: both are C (`bzip2-sys`, `zstd-sys`),
+# and the README already says plain and gzip are what the default build reads; `multi-format`
+# (niffler) is where bzip2, xz and zstd input live.
+needletail = { version = "0.6", default-features = false, features = ["flate2"] }
 memmap2 = "0.9"
 rayon = "1"
 bgzf = { version = "0.4", features = ["multithreading-simple"] }
