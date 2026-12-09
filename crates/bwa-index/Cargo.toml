@@ -30,7 +30,9 @@ tempfile = "3.10"
 #   `libsais-rs` = henriksson-lab/libsais-rs, a pure-Rust TRANSLATION of libsais, no C toolchain.
 #   `libsais`    = feldroop/libsais-rs, BINDINGS to Ilya Grebnov's C libsais (vendored source).
 # Both are used here, under the features below, and they produce identical suffix arrays.
-libsais-rs = { version = "0.2", optional = true }
+# Pinned exactly: an experimental, LLM-mediated translation (its own README says so), so each
+# version is taken only after the index comparison and the timings in the PR that bumps it.
+libsais-rs = { version = "=0.2.4", optional = true }
 # Bindings to Ilya Grebnov's C libsais, with OpenMP. Optional and OFF by default: it needs a C
 # toolchain and an OpenMP runtime at build time, which the pure-Rust translation above exists to
 # avoid. What it buys, measured on the 2L text of chr21 (93 M bases) and chr1 (498 M bases), suffix
