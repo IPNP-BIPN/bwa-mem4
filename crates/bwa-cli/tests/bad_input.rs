@@ -401,7 +401,7 @@ fn paired_input_refuses_file_aliases() {
 fn paired_input_checks_explicit_roles_without_requiring_labels() {
     let (dir, r1) = scratch("mate_labels");
     let r2 = dir.join("mate.fq");
-    let original = std::fs::read_to_string(&r1).unwrap();
+    let [read1, read2] = mate_role_reads();
     let prefix = tiny();
     for (first, second, accepted) in [
         ("r/1", "r/2", true),
@@ -415,8 +415,8 @@ fn paired_input_checks_explicit_roles_without_requiring_labels() {
         ("r", "r 1:N:0:1", false),
         ("r/1 2:N:0:1", "r/2", false),
     ] {
-        std::fs::write(&r1, original.replacen("@r", &format!("@{first}"), 1)).unwrap();
-        std::fs::write(&r2, original.replacen("@r", &format!("@{second}"), 1)).unwrap();
+        std::fs::write(&r1, read1.replacen("@r", &format!("@{first}"), 1)).unwrap();
+        std::fs::write(&r2, read2.replacen("@r", &format!("@{second}"), 1)).unwrap();
         let out = mem(&[prefix.as_os_str(), r1.as_os_str(), r2.as_os_str()]);
         let stdout = String::from_utf8_lossy(&out.stdout);
         let records: Vec<_> = stdout
@@ -425,8 +425,7 @@ fn paired_input_checks_explicit_roles_without_requiring_labels() {
             .collect();
         if accepted {
             assert!(out.status.success(), "{first}, {second}: {:?}", out.stderr);
-            assert_eq!(records.len(), 2);
-            assert!(records.iter().all(|line| line.starts_with("r\t")));
+            assert_sam_mate_roles(&records);
         } else {
             assert_refused(&out, "incorrect explicit mate label");
             assert!(records.is_empty());
@@ -438,7 +437,7 @@ fn paired_input_checks_explicit_roles_without_requiring_labels() {
 #[test]
 fn interleaved_input_checks_explicit_roles_without_requiring_labels() {
     let (dir, reads) = scratch("interleaved_mate_labels");
-    let original = std::fs::read_to_string(&reads).unwrap();
+    let [read1, read2] = mate_role_reads();
     let prefix = tiny();
     for (first, second, accepted) in [
         ("r/1", "r/2", true),
@@ -454,8 +453,8 @@ fn interleaved_input_checks_explicit_roles_without_requiring_labels() {
     ] {
         let pair = format!(
             "{}{}",
-            original.replacen("@r", &format!("@{first}"), 1),
-            original.replacen("@r", &format!("@{second}"), 1)
+            read1.replacen("@r", &format!("@{first}"), 1),
+            read2.replacen("@r", &format!("@{second}"), 1)
         );
         std::fs::write(&reads, pair).unwrap();
         let out = mem(&["-p".as_ref(), prefix.as_os_str(), reads.as_os_str()]);
@@ -466,14 +465,45 @@ fn interleaved_input_checks_explicit_roles_without_requiring_labels() {
             .collect();
         if accepted {
             assert!(out.status.success(), "{first}, {second}: {:?}", out.stderr);
-            assert_eq!(records.len(), 2);
-            assert!(records.iter().all(|line| line.starts_with("r\t")));
+            assert_sam_mate_roles(&records);
         } else {
             assert_refused(&out, "incorrect explicit mate label");
             assert!(records.is_empty());
         }
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Distinct inward-facing mates with known zero-based starts on the tiny reference.
+fn mate_role_reads() -> [String; 2] {
+    use bwa_core::dna::{comp2, nt4};
+
+    let fasta = std::fs::read_to_string(tiny()).unwrap();
+    let reference: String = fasta.lines().skip(1).collect();
+    let first = &reference[1000..1150];
+    let second: String = reference[1350..1500]
+        .bytes()
+        .rev()
+        .map(|base| char::from(b"ACGTN"[usize::from(comp2(nt4(base)))]))
+        .collect();
+    assert_ne!(first, second);
+    let quality = "I".repeat(150);
+    [
+        format!("@r\n{first}\n+\n{quality}\n"),
+        format!("@r\n{second}\n+\n{quality}\n"),
+    ]
+}
+
+fn assert_sam_mate_roles(records: &[&str]) {
+    assert_eq!(records.len(), 2);
+    // Positions distinguish the mates even when their normalized QNAMEs are identical.
+    for (record, (role, position)) in records.iter().zip([(0x40, "1001"), (0x80, "1351")]) {
+        let fields: Vec<_> = record.split('\t').collect();
+        assert_eq!(fields[0], "r");
+        let flag: u16 = fields[1].parse().unwrap();
+        assert_eq!(flag & (0x1 | 0x4 | 0x40 | 0x80), 0x1 | role, "{record}");
+        assert_eq!(fields[3], position, "{record}");
+    }
 }
 
 #[test]
