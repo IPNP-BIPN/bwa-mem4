@@ -415,7 +415,9 @@ cargo build --release
 Rust 1.96. macOS and Linux, on both x86_64 and aarch64. No system packages are needed: htslib is
 vendored and built from source by `hts-sys`.
 
-Contributions go to the `dev` branch; see [CONTRIBUTING.md](CONTRIBUTING.md).
+Read [CONTRIBUTING.md](CONTRIBUTING.md) before contributing: issues and reproducible differences from
+bwa-mem2 help most, and outside contributors open an issue before a pull request. Pull requests go
+to the `dev` branch.
 
 ## Upstream bugs
 

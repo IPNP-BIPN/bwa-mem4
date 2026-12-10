@@ -135,6 +135,29 @@ Suivi de la traine de parite. Chaque entree : champ concerne, cause, statut, pla
   passer ferait paniquer `-w` et `-B` (appaire), et changerait les records sous `-k`, `-Q` et `-B`,
   pour des valeurs qui n'ont pas de sens. Mesure sur 200 paires simulees et `testdata/tiny`.
 
+- **`index` sur un prefixe deja indexe : nous refusons, bwa-mem2 reecrit. ACCEPTE (2026-12-07, #149).**
+  bwa-mem2 reecrit les cinq fichiers en place, ce qui casse un `mem` qui les lit au meme moment.
+  Nous refusons tout composant existant sous `<prefix>` et `<prefix>.meth` (`--force` est accepte
+  et ne remplace rien), creons chaque fichier avec `create_new`, et posons `<prefix>.b4lock` et
+  `<prefix>.meth.b4lock` pendant le build. Une fin normale ou une erreur les retire ; un arret force
+  (Ctrl-C, OOM, timeout de l'ordonnanceur) les laisse, avec les fichiers partiels, et le build
+  suivant refuse tant qu'ils ne sont pas supprimes a la main. Exception : `index --mmi` sur un index
+  ordinaire complet et sans marqueur ne touche pas aux cinq fichiers et ne construit que le `.mmi`.
+  Mesure (bwa-mem2 2.2.1, `testdata/tiny`) : un second `index` sort en 0 et reecrit `.pac`.
+
+- **`-o` egal a un fichier de reads : nous refusons, bwa-mem2 l'ecrase. ACCEPTE (2026-12-07, #141).**
+  bwa-mem2 ouvre `-o` avec `fopen("w")` et detruit l'entree avant de la lire. Nous comparons
+  peripherique et inode (liens durs et symboliques compris ; identifiant de fichier sous Windows),
+  apres avoir retire les formes HTSlib `##idx##` et `file://`. Mesure (bwa-mem2 2.2.1) :
+  `mem -o reads.fq tiny.fa reads.fq` sort en 0 et `reads.fq` ne contient plus que du SAM.
+
+- **`-o` ouvert apres le chargement de l'index : une sortie existante survit a un index invalide.
+  ACCEPTE (2026-12-07, #151).** bwa-mem2 ouvre `-o` en lisant ses options, donc la tronque avant de
+  verifier l'index. Nous chargeons et validons l'index et `.alt` d'abord, et refusons `-o` quand il
+  designe un fichier de l'index, un `.alt` absent, ou `preload:`. Contrepartie : un `-o` non
+  inscriptible (repertoire absent) n'echoue qu'apres le chargement complet de l'index. Mesure
+  (bwa-mem2 2.2.1) : `mem -o out.sam idx_absent reads.fq` sort en 1 et `out.sam` est vide.
+
 ## Résolu (phase 8, via oracle instrumenté)
 
 - **Parité des régions sous-optimales (`XS`) + MAPQ, SE et PE : RÉSOLU.** Sur 5000 reads/paires

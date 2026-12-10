@@ -64,7 +64,8 @@ pub struct IndexArgs {
 /// per reference and reused by every subsequent `mem` run. Writes several side files derived from
 /// the FASTA path (the FM index itself, the packed 2-bit reference, and the contig dictionary);
 /// `bwa_index::build_index` owns the exact names and formats, which are byte-compatible with
-/// `bwa-mem2 index`. Existing index files require a fresh prefix.
+/// `bwa-mem2 index`. Existing index files require a fresh prefix, except that `--mmi` on a
+/// complete ordinary index leaves it untouched and builds only the minimizer indexes.
 ///
 /// # Parameters
 ///
@@ -108,7 +109,64 @@ pub fn run(args: IndexArgs) -> anyhow::Result<()> {
             anyhow::anyhow!("cannot write MMI destination {}: {error}", path.display())
         })?;
     }
-    let mut reservation = bwa_index::build::IndexBuildReservation::acquire(&prefix)?;
+    // `index --mmi` on an already indexed reference only adds the minimizer indexes, as the README
+    // documents. Anything short of a complete, idle ordinary index takes the normal path, which
+    // refuses existing components.
+    if !mmi_outputs.is_empty() && !args.meth && complete_ordinary_index(&args.fasta, &prefix)? {
+        eprintln!(
+            "[bwa-mem4 index] index files for {} exist; building only the MMI",
+            prefix.display()
+        );
+    } else {
+        build_core(&args, &prefix)?;
+        eprintln!(
+            "[bwa-mem4 index] built index for {} in {:.3}s",
+            args.fasta.display(),
+            t0.elapsed().as_secs_f64()
+        );
+    }
+    // Optional minimizer indexes, after the bwa five so a failure here cannot leave those missing.
+    for (preset, path) in mmi_outputs {
+        let t = Instant::now();
+        crate::cmd_longread::build_mmi(preset, &args.fasta, &path)?;
+        eprintln!(
+            "[bwa-mem4 index] built {} in {:.3}s",
+            path.display(),
+            t.elapsed().as_secs_f64()
+        );
+    }
+    Ok(())
+}
+
+/// Whether `prefix` already holds every ordinary index file, its ALT sidecar if the FASTA has one,
+/// and no build marker. A marker means a build is running or was killed, so its files are suspect.
+fn complete_ordinary_index(fasta: &Path, prefix: &Path) -> anyhow::Result<bool> {
+    // shortcut: a `.meth`-suffixed prefix reserves its parent's marker too; such prefixes keep the
+    // normal refusal rather than resolving that pair here.
+    if prefix
+        .as_os_str()
+        .as_encoded_bytes()
+        .to_ascii_lowercase()
+        .ends_with(b".meth")
+    {
+        return Ok(false);
+    }
+    for extension in ["b4lock", "meth.b4lock"] {
+        if sibling(prefix, extension).symlink_metadata().is_ok() {
+            return Ok(false);
+        }
+    }
+    for extension in ["pac", "ann", "amb", "0123", "bwt.2bit.64"] {
+        if !sibling(prefix, extension).is_file() {
+            return Ok(false);
+        }
+    }
+    Ok(relocated_alt(fasta, prefix, false)?.is_none())
+}
+
+/// Reserve the prefix and write the bwa index files (and, with `--meth`, the seed index).
+fn build_core(args: &IndexArgs, prefix: &Path) -> anyhow::Result<()> {
+    let mut reservation = bwa_index::build::IndexBuildReservation::acquire(prefix)?;
     let alt = relocated_alt(&args.fasta, reservation.requested_prefix(), args.meth)?;
     let publish_alt = || match alt {
         Some((source, destination)) => copy_alt(&source, &destination),
@@ -125,21 +183,6 @@ pub fn run(args: IndexArgs) -> anyhow::Result<()> {
         reservation.build_requested(&args.fasta, true, true, publish_alt)?;
     }
     reservation.finish()?;
-    eprintln!(
-        "[bwa-mem4 index] built index for {} in {:.3}s",
-        args.fasta.display(),
-        t0.elapsed().as_secs_f64()
-    );
-    // Optional minimizer indexes, after the bwa five so a failure here cannot leave those missing.
-    for (preset, path) in mmi_outputs {
-        let t = Instant::now();
-        crate::cmd_longread::build_mmi(preset, &args.fasta, &path)?;
-        eprintln!(
-            "[bwa-mem4 index] built {} in {:.3}s",
-            path.display(),
-            t.elapsed().as_secs_f64()
-        );
-    }
     Ok(())
 }
 
@@ -347,7 +390,6 @@ fn resolve_mmi_presets(values: &[String]) -> anyhow::Result<Vec<rammap::Preset>>
     Ok(out)
 }
 
-#[cfg(test)]
 fn sibling(prefix: &Path, extension: &str) -> PathBuf {
     let mut name = prefix.as_os_str().to_os_string();
     name.push(".");
@@ -566,6 +608,56 @@ mod tests {
             assert!(sibling(&prefix, "bwt.2bit.64").exists());
             assert_eq!(std::fs::read(&destination).unwrap(), alt);
         }
+    }
+
+    #[test]
+    fn mmi_on_existing_index_builds_only_the_mmi() {
+        let dir = tempfile::tempdir().unwrap();
+        let fasta = dir.path().join("ref.fa");
+        let mut reference = b">c\n".to_vec();
+        reference.extend(b"ACGTTGCA".repeat(64));
+        reference.push(b'\n');
+        std::fs::write(&fasta, reference).unwrap();
+        let args = |mmi: &[&str]| IndexArgs {
+            fasta: fasta.clone(),
+            prefix: None,
+            mmi: mmi.iter().map(|m| m.to_string()).collect(),
+            meth: false,
+            meth_only: false,
+            keep_meth_fasta: false,
+            force: false,
+        };
+        run(args(&[])).unwrap();
+        let core: Vec<_> = ["pac", "ann", "amb", "0123", "bwt.2bit.64"]
+            .iter()
+            .map(|ext| {
+                let path = sibling(&fasta, ext);
+                let bytes = std::fs::read(&path).unwrap();
+                (path, bytes)
+            })
+            .collect();
+
+        // Without --mmi a rebuild is still refused.
+        let error = run(args(&[])).unwrap_err().to_string();
+        assert!(error.contains("output exists"), "{error}");
+
+        run(args(&["map-ont"])).unwrap();
+        let mmi = crate::cmd_longread::mmi_path(&fasta, rammap::Preset::MapOnt);
+        rammap::Aligner::from_index(mmi.to_str().unwrap(), rammap::Preset::MapOnt).unwrap();
+        // Re-running rebuilds the MMI, which is how a failed MMI step is retried.
+        run(args(&["map-ont"])).unwrap();
+        for (path, bytes) in &core {
+            assert_eq!(&std::fs::read(path).unwrap(), bytes, "{}", path.display());
+        }
+
+        // A marker (running or killed build) or a missing component keeps the refusal.
+        std::fs::write(build_marker(&fasta), b"pid=1\n").unwrap();
+        let error = run(args(&["map-ont"])).unwrap_err().to_string();
+        assert!(error.contains("marker exists"), "{error}");
+        std::fs::remove_file(build_marker(&fasta)).unwrap();
+        std::fs::remove_file(sibling(&fasta, "0123")).unwrap();
+        let error = run(args(&["map-ont"])).unwrap_err().to_string();
+        assert!(error.contains("output exists"), "{error}");
     }
 
     #[test]
