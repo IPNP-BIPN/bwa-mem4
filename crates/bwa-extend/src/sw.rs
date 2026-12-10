@@ -1019,8 +1019,14 @@ pub(crate) fn ksw_global2_scalar(
 }
 
 /// The narrowest half band that [`ksw_global2`] can be given without changing a byte of its result,
-/// and the score of a real alignment that proves it. Not in the C: this only decides how few cells
-/// the DP needs to visit.
+/// and the score of a real alignment that proves it. Not in bwa-mem2's C: this only decides how few
+/// cells the DP needs to visit.
+///
+/// The construction is fg-labs/bwa-mem3's certified CIGAR band, by Nils Homer (nh13), merged on
+/// 2026-10-10: <https://github.com/fg-labs/bwa-mem3/pull/575> for equal lengths (the ungapped
+/// alignment as the lower bound, and no DP when the band is 0) and
+/// <https://github.com/fg-labs/bwa-mem3/pull/580> for unequal lengths (the best single-gap alignment
+/// as the lower bound). This port added it in c245370 without saying so.
 ///
 /// `S` is the score of the best alignment with a single gap of exactly the length difference (no gap
 /// at all for equal lengths), found by one linear scan. The optimum is at least `S`. A path that
@@ -1153,6 +1159,9 @@ const EXC_MAX_V: i32 = 16;
 /// opens from the diagonal for `o_min` and closes for `o_min` after a pair or for nothing after an
 /// `I` run, whose open it already paid. Each real excursion is one of these walks at no more than
 /// its real cost, so if no walk closes above 0, no path scores above `S`.
+///
+/// This refines the band-0 skip of fg-labs/bwa-mem3 PR 575 (see [`tightened_global_band`]), which
+/// skips the DP only when a whole-read bound proves the diagonal.
 fn excursions_cannot_gain(
     query: &[u8],
     target: &[u8],
