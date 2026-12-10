@@ -1159,6 +1159,9 @@ const EXC_MAX_V: i32 = 16;
 /// opens from the diagonal for `o_min` and closes for `o_min` after a pair or for nothing after an
 /// `I` run, whose open it already paid. Each real excursion is one of these walks at no more than
 /// its real cost, so if no walk closes above 0, no path scores above `S`.
+///
+/// This refines the band-0 skip of fg-labs/bwa-mem3 PR 575 (see [`tightened_global_band`]), which
+/// skips the DP only when a whole-read bound proves the diagonal.
 fn excursions_cannot_gain(
     query: &[u8],
     target: &[u8],
