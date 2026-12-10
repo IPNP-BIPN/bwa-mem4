@@ -2301,7 +2301,7 @@ fn hts_local_path(path: &Path) -> PathBuf {
     }
 }
 
-/// Reject identical mate paths and regular-file aliases before spawning either mate reader.
+/// Reject identical mate paths and aliases of regular files or Unix FIFOs before opening them.
 fn reject_same_mate_file(args: &MemArgs) -> anyhow::Result<()> {
     let Some(right) = args.reads2.as_deref() else {
         return Ok(());
@@ -2310,12 +2310,30 @@ fn reject_same_mate_file(args: &MemArgs) -> anyhow::Result<()> {
     if left == right {
         anyhow::bail!("R1 and R2 refer to the same file: {}", left.display());
     }
+    #[cfg(not(unix))]
     if left == Path::new("-") || right == Path::new("-") {
         return Ok(());
     }
     // Leave open errors to the reader and avoid opening streams for identity checks.
-    if let (Ok(l), Ok(r)) = (std::fs::metadata(left), std::fs::metadata(right)) {
-        if l.is_file() && r.is_file() && same_file(left, &l, right, &r)? {
+    let metadata = |path: &Path| {
+        #[cfg(unix)]
+        if path == Path::new("-") {
+            use std::os::fd::AsFd;
+            let stdin = std::io::stdin().as_fd().try_clone_to_owned()?;
+            return std::fs::File::from(stdin).metadata();
+        }
+        std::fs::metadata(path)
+    };
+    if let (Ok(l), Ok(r)) = (metadata(left), metadata(right)) {
+        let regular_files = l.is_file() && r.is_file();
+        #[cfg(unix)]
+        let comparable = {
+            use std::os::unix::fs::FileTypeExt;
+            regular_files || (l.file_type().is_fifo() && r.file_type().is_fifo())
+        };
+        #[cfg(not(unix))]
+        let comparable = regular_files;
+        if comparable && same_file(left, &l, right, &r)? {
             anyhow::bail!(
                 "R1 and R2 refer to the same file: {} and {}",
                 left.display(),
