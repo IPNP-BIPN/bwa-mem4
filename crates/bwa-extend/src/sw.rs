@@ -1019,8 +1019,14 @@ pub(crate) fn ksw_global2_scalar(
 }
 
 /// The narrowest half band that [`ksw_global2`] can be given without changing a byte of its result,
-/// and the score of a real alignment that proves it. Not in the C: this only decides how few cells
-/// the DP needs to visit.
+/// and the score of a real alignment that proves it. Not in bwa-mem2's C: this only decides how few
+/// cells the DP needs to visit.
+///
+/// The construction is fg-labs/bwa-mem3's certified CIGAR band, by Nils Homer (nh13), merged on
+/// 2026-10-10: <https://github.com/fg-labs/bwa-mem3/pull/575> for equal lengths (the ungapped
+/// alignment as the lower bound, and no DP when the band is 0) and
+/// <https://github.com/fg-labs/bwa-mem3/pull/580> for unequal lengths (the best single-gap alignment
+/// as the lower bound). This port added it in c245370 without saying so.
 ///
 /// `S` is the score of the best alignment with a single gap of exactly the length difference (no gap
 /// at all for equal lengths), found by one linear scan. The optimum is at least `S`. A path that
