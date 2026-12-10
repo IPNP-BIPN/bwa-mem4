@@ -1028,6 +1028,11 @@ pub(crate) fn ksw_global2_scalar(
 /// <https://github.com/fg-labs/bwa-mem3/pull/580> for unequal lengths (the best single-gap alignment
 /// as the lower bound). This port added it in c245370 without saying so.
 ///
+/// The construction is fg-labs/bwa-mem3's: the certified band for equal lengths, with the DP
+/// skipped at `w == 0`, comes from <https://github.com/fg-labs/bwa-mem3/pull/575>, and the bound
+/// from the best single-gap alignment for unequal lengths from
+/// <https://github.com/fg-labs/bwa-mem3/pull/580> (both merged 2026-10-10).
+///
 /// `S` is the score of the best alignment with a single gap of exactly the length difference (no gap
 /// at all for equal lengths), found by one linear scan. The optimum is at least `S`. A path that
 /// strays `v >= 1` columns past the offsets the length difference requires carries at least `v` of
@@ -1148,6 +1153,8 @@ const EXC_MAX_V: i32 = 16;
 
 /// Whether no path between equal-length `query` and `target` within `v` diagonals of the main one
 /// scores above the main diagonal, by an upper bound on what each excursion off it can gain.
+/// It extends the `w == 0` certificate of [`tightened_global_band`] (fg-labs/bwa-mem3#575) to
+/// diagonals with more mismatches.
 ///
 /// An excursion leaves the diagonal and comes back; it holds pairs `(k, k + d)` with `d != 0`, `I`
 /// bases (query only) and `D` bases, as many `D` as `I`. Measured against the diagonal over the
