@@ -27,7 +27,10 @@
 # Optional:
 #   REGION=chr21     restrict calling and scoring to one contig (the CI-sized mode)
 #   THREADS=8        default: all cores
-#   OUT=work/happy   output directory
+#   OUT=work/happy-run   new output directory (default: unique work/happy_* path)
+#   RESUME=1         retry in an existing, dedicated OUT with a single writer. Keep inputs,
+#                    tools, options and completed files unchanged. Unfinished stages and scores are replaced.
+# Before each run, verify the FASTA index (.fai and, for BGZF, .gzi) is complete.
 #   MEM4=...         path to the bwa-mem4 binary (default target/release/bwa-mem4)
 #   ORACLE=bwa-mem2  the oracle to compare against, on PATH or as a path
 #
@@ -36,7 +39,7 @@
 #
 #   micromamba install -c conda-forge -c bioconda samtools bcftools rtg-tools bwa-mem2
 set -euo pipefail
-cd "$(dirname "$0")/.."
+CDPATH= cd -- "$(dirname -- "$0")/.."
 
 : "${REF:?set REF to the reference FASTA (the same prefix the index was built from)}"
 : "${R1:?set R1 to the first read file}"
@@ -44,12 +47,34 @@ cd "$(dirname "$0")/.."
 : "${TRUTH_VCF:?set TRUTH_VCF to the GIAB benchmark VCF}"
 : "${TRUTH_BED:?set TRUTH_BED to the GIAB confident-regions BED}"
 THREADS="${THREADS:-$( (nproc 2>/dev/null || sysctl -n hw.ncpu) )}"
-OUT="${OUT:-work/happy}"
+RESUME="${RESUME:-0}"
+case "$RESUME" in
+  0) OUT="${OUT:-work/happy_$(date +%Y%m%d_%H%M%S)-$$}" ;;
+  1) : "${OUT:?set OUT to the existing GIAB directory when RESUME=1}" ;;
+  *) echo "RESUME must be 0 or 1" >&2; exit 1 ;;
+esac
 MEM4="${MEM4:-target/release/bwa-mem4}"
 ORACLE="${ORACLE:-bwa-mem2}"
 REGION="${REGION:-}"
 
-mkdir -p "$OUT"
+command -v -- "$ORACLE" > /dev/null || { echo "oracle ($ORACLE) not found" >&2; exit 1; }
+
+if [ "$RESUME" = 1 ]; then
+  while [[ "$OUT" != / && "$OUT" == */ ]]; do
+    OUT="${OUT%/}"
+  done
+  [ -d "$OUT" ] && [ ! -L "$OUT" ] || { echo "RESUME=1 requires an existing OUT directory" >&2; exit 1; }
+else
+  mkdir -p -- "$(dirname -- "$OUT")"
+  mkdir -- "$OUT" || { echo "GIAB gate requires a new OUT directory" >&2; exit 1; }
+fi
+case "$OUT" in -*) OUT="./$OUT" ;; esac
+
+# macOS ships md5 instead of md5sum.
+digest() {
+  if command -v md5sum > /dev/null; then md5sum | cut -d' ' -f1; else md5 -q; fi
+}
+
 echo "== configuration =="
 echo "ref=$REF reads=$R1,$R2 threads=$THREADS region=${REGION:-whole genome} out=$OUT"
 
@@ -62,9 +87,13 @@ echo "ref=$REF reads=$R1,$R2 threads=$THREADS region=${REGION:-whole genome} out
 align() {
   local label="$1" tool="$2"; shift 2
   local bam="$OUT/$label.bam"
-  if [ -s "$bam" ]; then
-    echo "== $label: reusing $bam =="
-    return
+  if [ "$RESUME" = 1 ]; then
+    if [ -f "$bam.done" ] && [ -s "$bam" ] && [ -s "$bam.bai" ]; then
+      echo "== $label: reusing $bam =="
+      return
+    fi
+    # Invalidate the dependent call before replacing its BAM, even if this retry fails.
+    rm -f -- "$OUT/$label.vcf.gz.done" "$bam.done" "$bam" "$bam.bai" "$OUT/$label.aln.log"
   fi
   echo "== $label: aligning =="
   # Piped straight into `samtools sort`: writing the SAM out and reading it back would double the
@@ -72,6 +101,7 @@ align() {
   "$tool" mem -t "$THREADS" "$REF" "$R1" "$R2" 2> "$OUT/$label.aln.log" \
     | samtools sort -@ "$THREADS" -o "$bam" -
   samtools index -@ "$THREADS" "$bam"
+  : > "$bam.done"
 }
 
 # Call variants. bcftools rather than GATK or DeepVariant, for one reason: this gate is about the
@@ -82,9 +112,12 @@ align() {
 call() {
   local label="$1"
   local bam="$OUT/$label.bam" vcf="$OUT/$label.vcf.gz"
-  if [ -s "$vcf" ]; then
-    echo "== $label: reusing $vcf =="
-    return
+  if [ "$RESUME" = 1 ]; then
+    if [ -f "$vcf.done" ] && [ -s "$vcf" ] && [ -s "$vcf.tbi" ]; then
+      echo "== $label: reusing $vcf =="
+      return
+    fi
+    rm -f -- "$vcf.done" "$vcf" "$vcf.tbi"
   fi
   echo "== $label: calling =="
   # `-a AD` because the scorers want allele depths; `-Ou` between the two so the intermediate BCF is
@@ -93,6 +126,7 @@ call() {
   bcftools mpileup -Ou -f "$REF" -a AD ${REGION:+-r "$REGION"} --threads "$THREADS" "$bam" \
     | bcftools call -mv -Oz --threads "$THREADS" -o "$vcf" -
   bcftools index -t "$vcf"
+  : > "$vcf.done"
 }
 
 # Score one VCF against the truth set, inside the confident regions.
@@ -106,15 +140,12 @@ score() {
   local vcf="$OUT/$label.vcf.gz"
   echo "== $label: scoring =="
   if command -v rtg > /dev/null; then
-    # The SDF is the reference in rtg's own format, built once and reused by both arms.
-    [ -d "$OUT/sdf" ] || rtg format -o "$OUT/sdf" "$REF" > /dev/null
-    rm -rf "$OUT/eval-$label"
     rtg vcfeval -b "$TRUTH_VCF" -c "$vcf" -e "$TRUTH_BED" -t "$OUT/sdf" \
       ${REGION:+--region "$REGION"} -o "$OUT/eval-$label" > /dev/null
     echo "-- $label (rtg vcfeval) --"
     cat "$OUT/eval-$label/summary.txt"
   elif command -v hap.py > /dev/null; then
-    rm -rf "$OUT/eval-$label"; mkdir -p "$OUT/eval-$label"
+    mkdir "$OUT/eval-$label"
     hap.py "$TRUTH_VCF" "$vcf" -f "$TRUTH_BED" -r "$REF" \
       ${REGION:+-l "$REGION"} -o "$OUT/eval-$label/happy" > /dev/null
     echo "-- $label (hap.py) --"
@@ -127,7 +158,6 @@ score() {
   fi
 }
 
-command -v "$ORACLE" > /dev/null || [ -x "$ORACLE" ] || { echo "oracle ($ORACLE) not found" >&2; exit 1; }
 align mem4 "$MEM4"
 align oracle "$ORACLE"
 DIFFER=0
@@ -136,8 +166,8 @@ DIFFER=0
 # the table below is guaranteed to have two identical rows. If it FAILS, the table is the
 # interesting part, so the script continues rather than exiting.
 echo "== record-level identity of the two BAMs =="
-a=$(samtools view "$OUT/mem4.bam" | md5sum | cut -d' ' -f1)
-b=$(samtools view "$OUT/oracle.bam" | md5sum | cut -d' ' -f1)
+a=$(samtools view "$OUT/mem4.bam" | digest)
+b=$(samtools view "$OUT/oracle.bam" | digest)
 if [ "$a" = "$b" ]; then
   echo "BAM records identical ($a)"
 else
@@ -152,10 +182,19 @@ call oracle
 echo "== VCF identity =="
 # Compares the CALLS, not the file: a gzip member's bytes depend on the compressor's state and
 # every VCF carries the command line that produced it in its header.
-va=$(bcftools view -H "$OUT/mem4.vcf.gz" | md5sum | cut -d' ' -f1)
-vb=$(bcftools view -H "$OUT/oracle.vcf.gz" | md5sum | cut -d' ' -f1)
+va=$(bcftools view -H "$OUT/mem4.vcf.gz" | digest)
+vb=$(bcftools view -H "$OUT/oracle.vcf.gz" | digest)
 if [ "$va" = "$vb" ]; then echo "VCF records identical ($va)"; else echo "VCF records DIFFER: mem4=$va oracle=$vb"; DIFFER=1; fi
 
+# Both scorers require fresh output directories.
+if [ "$RESUME" = 1 ]; then
+  rm -rf -- "$OUT/eval-mem4" "$OUT/eval-oracle" "$OUT/sdf"
+fi
+
+# Build one SDF from this run's reference and share it across both RTG scores.
+if command -v rtg > /dev/null; then
+  rtg format -o "$OUT/sdf" "$REF" > /dev/null
+fi
 score mem4
 score oracle
 
