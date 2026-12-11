@@ -15,7 +15,7 @@ use bwa_core::alt_lift::{AltLift, AltLift1};
 use bwa_core::MemOpt;
 use bwa_index::{BntSeq, FmIndex};
 
-use crate::cigar::{gen_cigar_band, reg2aln};
+use crate::cigar::{gen_cigar_band, reg2aln, reg2aln_scored};
 use crate::MemAlnReg;
 
 /// The widest band floor a lifted region carries (the fork's `MEM_ALT_BW_MAX`, 10 bits less one):
@@ -522,7 +522,19 @@ const CANNOT_REPLACE: u8 = 2;
 
 /// `mem_alt_project`: lift the read's ALT regions, drop the ones a lift made redundant, and leave
 /// the survivors in priority order. A no-op without `--alt-project` or when nothing lifts.
+///
+/// This entry point uses sidecar geometry alone. Use [`project_read`] to check destination
+/// sequence support before accepting a lift.
 pub fn project(opt: &MemOpt, bns: &BntSeq, regs: &mut Vec<MemAlnReg>) {
+    project_with_filter(opt, bns, regs, |_| true);
+}
+
+fn project_with_filter(
+    opt: &MemOpt,
+    bns: &BntSeq,
+    regs: &mut Vec<MemAlnReg>,
+    accept: impl Fn(&MemAlnReg) -> bool,
+) {
     let Some(l) = opt.alt_lift.as_deref() else {
         return;
     };
@@ -562,6 +574,22 @@ pub fn project(opt: &MemOpt, bns: &BntSeq, regs: &mut Vec<MemAlnReg>) {
         {
             continue;
         }
+        let toff = bns.contigs[iv.trid as usize].offset;
+        let mut candidate = p.clone();
+        if is_rev ^ iv.rev {
+            candidate.rb = (l_pac << 1) - (toff + iv.pe);
+            candidate.re = (l_pac << 1) - (toff + iv.ps);
+        } else {
+            candidate.rb = toff + iv.ps;
+            candidate.re = toff + iv.pe;
+        }
+        candidate.seedlen0 = p.rid;
+        candidate.rid = iv.trid;
+        candidate.is_alt = false;
+        candidate.alt_bw = (iv.max_diag + 1) as u16;
+        if !accept(&candidate) {
+            continue;
+        }
         if e.is_empty() {
             e = regs
                 .iter()
@@ -569,19 +597,7 @@ pub fn project(opt: &MemOpt, bns: &BntSeq, regs: &mut Vec<MemAlnReg>) {
                 .map(|(k, r)| (k, r.rid, UNLIFTED))
                 .collect();
         }
-        let toff = bns.contigs[iv.trid as usize].offset;
-        let p = &mut regs[i];
-        if is_rev ^ iv.rev {
-            p.rb = (l_pac << 1) - (toff + iv.pe);
-            p.re = (l_pac << 1) - (toff + iv.ps);
-        } else {
-            p.rb = toff + iv.ps;
-            p.re = toff + iv.pe;
-        }
-        p.seedlen0 = p.rid;
-        p.rid = iv.trid;
-        p.is_alt = false;
-        p.alt_bw = (iv.max_diag + 1) as u16;
+        regs[i] = candidate;
         e[i].2 = CAN_REPLACE;
     }
     if e.is_empty() {
@@ -703,7 +719,9 @@ pub fn project_read(
     codes: &[u8],
     regs: &mut Vec<MemAlnReg>,
 ) -> Option<Vec<u8>> {
-    project(opt, bns, regs);
+    project_with_filter(opt, bns, regs, |candidate| {
+        reg2aln_scored(fm, bns, opt, codes.len() as i32, codes, candidate).1 > 0
+    });
     if !opt.alt_project_primary {
         return None;
     }

@@ -111,7 +111,11 @@ use bwa_core::MemOpt;
 use bwa_extend::ksw_extend2;
 use bwa_index::{BntSeq, FmIndex};
 
-/// `BWA4_EMIT_SPLIT=1`: where the `sam_emit` stage's time goes, inside one read pair.
+/// `BWA4_EMIT_SPLIT=1`: counters for CIGAR and alternate-hit alignment work.
+///
+/// With `--alt-project`, reference fetch and global alignment counters also include destination
+/// scoring during lift screening, including candidates that are never emitted. They do not
+/// isolate time spent in the `sam_emit` stage.
 ///
 /// The stage is 15.9% of the x86 wgsim wall at 15.8 us per pair, against 2.7 us per pair for the
 /// SAME data on an M4: 5.9x core-for-core where the vector kernels sit at 2.6x. Something in this
