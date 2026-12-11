@@ -348,11 +348,17 @@ hit remains an ALT candidate in `keep-alt`. `primary` drops unprojected ALT hits
 that the destination is the correct copy of a repeat, and stricter penalties can reject a genuine
 divergent lift.
 
+If a lift replaces an exact native primary alignment, MEM4 can bound its MAPQ using native
+confidence at the same strand, read span, reference interval and rendered position and CIGAR. Native paired
+confidence applies when both independently selected proper-pair alignments match, including mate
+rescue when enabled. Otherwise an unshadowed native hit can supply the single-end bound.
+Supplementary `SA:Z` entries use the emitted MAPQ.
+
 `--alt-project-exclude-bed` (plain or gzipped BED) skips each `.alt` line whose primary footprint
 overlaps an interval. Projection is refused with `-j` and `--meth`. Before the destination score
-check, `scripts/alt_project_diff.sh` reported parity on the bwa-mem3 0.18 ALT fixtures. Projection
-can now differ from bwa-mem3 when the destination does not score positively. Without
-`--alt-project`, this check does not run.
+check and the MAPQ bound, `scripts/alt_project_diff.sh` reported parity on the bwa-mem3 0.18 ALT
+fixtures. Rejected destinations and capped MAPQ can now differ from bwa-mem3. Both rules apply
+only with `--alt-project`.
 
 ## GPU
 

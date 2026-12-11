@@ -242,6 +242,14 @@ pub(super) enum PackedList {
 }
 
 impl PackedList {
+    pub(super) fn iter_unpacked(&self) -> impl ExactSizeIterator<Item = MemAlnReg> + Clone + '_ {
+        (0..self.len()).map(|i| match self {
+            Self::Narrow32 { frac, regs } => regs[i].to_narrow(*frac).widen().unpack(),
+            Self::Narrow(regs) => regs[i].widen().unpack(),
+            Self::Wide(regs) => regs[i].unpack(),
+        })
+    }
+
     pub(super) fn len(&self) -> usize {
         match self {
             PackedList::Narrow32 { regs, .. } => regs.len(),
