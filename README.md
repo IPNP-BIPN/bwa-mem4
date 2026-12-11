@@ -417,7 +417,7 @@ vendored and built from source by `hts-sys`.
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md) before contributing: issues and reproducible differences from
 bwa-mem2 help most, and outside contributors open an issue before a pull request. Pull requests go
-to the `dev` branch.
+to the `dev` branch. AI-assisted work must follow the [AI policy](AI_POLICY.md).
 
 ## Upstream bugs
 
