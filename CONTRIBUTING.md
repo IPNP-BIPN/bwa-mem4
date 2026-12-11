@@ -20,7 +20,7 @@ after it, and branches, CI and releases are in [RELEASING.md](RELEASING.md). The
   [Who can open a pull request](#who-can-open-a-pull-request). Pull requests that nobody invited may
   be closed without review.
 - **AI-assisted work is allowed under a strict [AI policy](AI_POLICY.md).** A named person answers for
-  every line, discloses every tool used, writes the description and review replies themselves, and
+  every line, discloses every tool used, stands behind the description and review replies, and
   runs the parity gates themselves. Violations get the contribution closed; a false disclosure gets
   the account blocked.
 - **We treat a pull request as a detailed description of a problem plus one possible solution**,
@@ -77,8 +77,8 @@ option doesn't settle that decision; a comment on the issue arguing for one migh
 
 AI-assisted contributions are governed by [AI_POLICY.md](AI_POLICY.md), which is binding and
 overrides this page where it is stricter. Read it before you open anything. In short: disclosure in
-the pull request template's **AI use** field is mandatory, you write the description and every
-review reply yourself, you run and report the checks yourself, and agent-submitted work is closed.
+the pull request template's **AI use** field is mandatory, the description and review
+replies must state your own reasons and decisions, you run and report the checks yourself, and agent-submitted work is closed.
 
 Even with honest disclosure, a pull request without significant evidence of human engagement is
 closed without review. Signs that it lacks it:

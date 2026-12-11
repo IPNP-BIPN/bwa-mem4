@@ -28,14 +28,16 @@ binding, not advisory. Where it is stricter than [CONTRIBUTING.md](CONTRIBUTING.
 - A missing field is treated as an unanswered template prompt. **A false or misleading disclosure
   is the most serious violation of this policy** (see section 6).
 
-## 3. What must be written by you
+## 3. Your own words and decisions
 
-- The pull request description and every reply to review are written by you, in your own words.
-  Machine translation of text you wrote is fine; generated text is not.
-- Do not paste a maintainer's review into a tool and post its answer. If you cannot answer a
-  question yourself, say so; that is acceptable, a generated answer is not.
+- You may use tools to help phrase, shorten or translate the pull request description and your
+  review replies. The content must be yours: the reasons, the decisions and the checks you
+  describe are things you understood, made and ran, and you have reread and stand behind every
+  sentence you post.
+- Review replies must reflect your own understanding. Pasting a maintainer's question into a tool
+  and posting its answer unread is not acceptable. If you don't know an answer, say so.
 - Decisions are yours: which option you chose, which you rejected and why. A model's rationale
-  restated as your own is not a decision.
+  you have not checked is not a decision.
 
 ## 4. What we do not accept
 
