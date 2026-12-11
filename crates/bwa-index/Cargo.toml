@@ -30,7 +30,9 @@ tempfile = "3.10"
 #   `libsais-rs` = henriksson-lab/libsais-rs, a pure-Rust TRANSLATION of libsais, no C toolchain.
 #   `libsais`    = feldroop/libsais-rs, BINDINGS to Ilya Grebnov's C libsais (vendored source).
 # Both are used here, under the features below, and they produce identical suffix arrays.
-libsais-rs = { version = "0.2", optional = true }
+# Pinned exactly: an experimental, LLM-mediated translation (its own README says so), so each
+# version is taken only after the index comparison and the timings in the PR that bumps it.
+libsais-rs = { version = "=0.2.4", optional = true }
 # Bindings to Ilya Grebnov's C libsais, with OpenMP. Optional and OFF by default: it needs a C
 # toolchain and an OpenMP runtime at build time, which the pure-Rust translation above exists to
 # avoid. What it buys, measured on the 2L text of chr21 (93 M bases) and chr1 (498 M bases), suffix
@@ -62,11 +64,15 @@ traffic = []
 # translation of Ilya Grebnov's libsais), ~3x faster to build than the in-tree SA-IS and BYTE-IDENTICAL
 # (a suffix array is unique; gated by scripts/index_diff.sh). `--no-default-features` falls back to the
 # dependency-free SA-IS. Only `index` build speed changes, never `mem` output.
-default = ["libsais-c"]
-# The pure-Rust translation. No longer the default, kept as the escape hatch for a build with no C
-# compiler at all (the CLI needs one anyway for rust-htslib, but this crate on its own does not).
+#
+# The library's default is the pure-Rust one so that a crate embedding bwa-mem4 needs no C compiler:
+# bwa-seed, bwa-chain and bwa-mem take this crate with its default features, so whatever is here
+# reaches every embedder. The binary turns `libsais-c` on in its own default (crates/bwa-cli), which
+# wins over `libsais` when both are set, so `bwa-mem4 index` keeps the C speed.
+default = ["libsais"]
+# The pure-Rust translation, the library's default.
 libsais = ["dep:libsais-rs"]
-# Ilya Grebnov's C libsais, serial. This is the default: it needs a C compiler and nothing else (the
+# Ilya Grebnov's C libsais, serial. The binary's default: it needs a C compiler and nothing else (the
 # C source is vendored by the crate, there is no system package to install), and it is 1.7x faster
 # than the Rust translation before any threading enters the picture.
 libsais-c = ["dep:libsais"]

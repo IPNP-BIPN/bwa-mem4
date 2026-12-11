@@ -105,6 +105,9 @@ capsa = ["bwa-index/capsa"]
 #     brew install libomp
 #     cargo build --release -p bwa-mem4 --features libsais-c-omp
 libsais-c-omp = ["bwa-index/libsais-c-omp"]
+# The C libsais for `bwa-mem4 index`, in the default set so the binary builds its index as fast as
+# before. bwa-index's own default is the pure-Rust translation, for embedders; this wins over it.
+libsais-c = ["bwa-index/libsais-c"]
 
 # Fast gzip input passthrough. ON by default through `bwa-io`'s own default; this entry exists so
 # the binary's build line can still name it, and so `--no-default-features` has something to turn
@@ -113,7 +116,14 @@ libsais-c-omp = ["bwa-index/libsais-c-omp"]
 #     cargo build --release -p bwa-mem4 --no-default-features
 #
 # No external build tool: the backend is `zlib-rs`, pure Rust. See crates/bwa-io/Cargo.toml.
-default = ["fast-gzip", "parallel-gzip", "xz-input", "hts-output", "mimalloc"]
+default = [
+    "fast-gzip",
+    "parallel-gzip",
+    "xz-input",
+    "hts-output",
+    "mimalloc",
+    "libsais-c",
+]
 # Binary BAM/CRAM output (`-o out.bam`, `-o out.cram`), through rust-htslib. In
 # the default set, so the binary is unchanged. Turning it off drops `rust-htslib`
 # and with it `hts-sys`, bindgen, clang and the C toolchain they need, which is

@@ -109,7 +109,7 @@ use crate::sais::suffix_array_inplace;
 /// length `2L+1`, `sa[0] == 2L`, `sa[1..]` the suffix array of `bref`. A suffix array is unique, so
 /// this is byte-identical to the SA-IS path; it is only faster to build. `fs = 0` (no extra scratch),
 /// `freq = None` (we do not need the symbol histogram; `count[]` is computed separately below).
-/// Suffix array via Ilya Grebnov's C libsais, the default backend.
+/// Suffix array via Ilya Grebnov's C libsais, the binary's default backend (`libsais-c`).
 ///
 /// Same array as every other backend here, because a suffix array is UNIQUE: a different
 /// construction either produces the same permutation or is wrong. The `index_diff` gate checks
