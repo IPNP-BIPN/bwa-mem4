@@ -335,17 +335,24 @@ Details, options and validation: [docs/meth-mode.md](docs/meth-mode.md).
 
 ## ALT projection (`--alt-project`)
 
-`mem --alt-project keep-alt|primary [--alt-project-exclude-bed FILE]` is fg-labs/bwa-mem3 0.18's
-ALT projection (#775, #802): alignments to ALT contigs are lifted onto the primary assembly through
-`<idxbase>.alt` before pairing and MAPQ, so an ALT haplotype can decide where a read goes. A lifted
-record is re-aligned to the primary reference, keeps the ALT score as AS and names its ALT in
-`XL:Z`. A hit the lift cannot describe (an `.alt` clip, an end in an ALT insertion, less than half
-aligned, ALT indels wider than `-w`, 1022 or the re-alignment band) stays on its ALT under
-`keep-alt`; `primary` drops it, leaves the ALT `@SQ` out, and writes a read left with no hit
-unmapped with `OA:Z`. `--alt-project-exclude-bed` (plain or gzipped BED) skips each `.alt` line
-whose primary footprint overlaps an interval. Refused with `-j` and `--meth`. Output is
-byte-identical to bwa-mem3 0.18 on the fork's own ALT fixtures, both modes, SE and PE, with and
-without the BED (`scripts/alt_project_diff.sh`); without the option nothing changes.
+`mem --alt-project keep-alt|primary [--alt-project-exclude-bed FILE]` ports ALT projection from
+fg-labs/bwa-mem3 0.18 (#775, #802). Alignments to ALT contigs are lifted onto the primary assembly
+through `<idxbase>.alt` before pairing and MAPQ. An accepted lift is realigned to the primary
+reference, keeps the ALT score in `AS:i`, and names its ALT in `XL:Z`.
+
+In addition to the sidecar geometry checks (clips, ends in ALT insertions, less than half aligned,
+or indels wider than `-w`, 1022, or the realignment band), MEM4 requires a positive score from
+realignment to the destination's fixed endpoints under the configured scoring penalties. A rejected
+hit remains an ALT candidate in `keep-alt`. `primary` drops unprojected ALT hits and omits ALT
+`@SQ` entries. A read left with no alignment can carry `OA:Z`. A positive score does not establish
+that the destination is the correct copy of a repeat, and stricter penalties can reject a genuine
+divergent lift.
+
+`--alt-project-exclude-bed` (plain or gzipped BED) skips each `.alt` line whose primary footprint
+overlaps an interval. Projection is refused with `-j` and `--meth`. Before the destination score
+check, `scripts/alt_project_diff.sh` reported parity on the bwa-mem3 0.18 ALT fixtures. Projection
+can now differ from bwa-mem3 when the destination does not score positively. Without
+`--alt-project`, this check does not run.
 
 ## GPU
 
