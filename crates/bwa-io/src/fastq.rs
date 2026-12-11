@@ -99,6 +99,8 @@ pub struct Record {
     /// tab-separated field of the SAM line, after every tag including RG:Z/SA:Z/XA:Z; it is not a
     /// typed `TAG:TYPE:VALUE` tag.
     comment_len: u32,
+    /// Bit mask of explicit mate numbers from the FASTQ name and comment.
+    mate_labels: u8,
     /// Whether FASTQ line 4 is present, i.e. whether `seq_len` bytes of Phred+33 quality follow the
     /// sequence. A flag rather than a length because quality is always exactly as long as the
     /// sequence, and rather than `comment_len`'s zero-means-absent trick because a zero-length read
@@ -312,6 +314,16 @@ fn unpack_codes(packed: &[u8], n: usize, out: &mut Vec<u8>) {
 }
 
 impl Record {
+    fn check_mate_label(&self, expected: u8) -> Result<()> {
+        if self.mate_labels & !expected != 0 {
+            return Err(Error::Fastq(format!(
+                "read '{}' has an incorrect explicit mate label for input R{expected}",
+                String::from_utf8_lossy(self.name())
+            )));
+        }
+        Ok(())
+    }
+
     /// SAM column 1 (QNAME), as raw bytes: a FASTQ header need not be valid UTF-8, and bwa copies it
     /// through unchanged, so converting it here would change the output.
     #[inline]
@@ -1064,6 +1076,11 @@ impl FastqReader {
                     name_len: name.len() as u32,
                     seq_len: seq.len() as u32,
                     comment_len: comment_len as u32,
+                    mate_labels: if qual.is_some() {
+                        mate_labels(rec.id(), name.len(), comment)
+                    } else {
+                        0
+                    },
                     has_qual: qual.is_some(),
                     bases,
                     buf: buf.into_boxed_slice(),
@@ -1136,12 +1153,14 @@ struct RecordStream {
     /// Chunks from the reader thread, or the first error it hit. `None` once dropped, which is how
     /// [`Drop`] releases the thread before joining it.
     rx: Option<std::sync::mpsc::Receiver<Result<Vec<Record>>>>,
+    /// Opening or reading this input may block until an external producer acts.
+    streamed: bool,
     /// The chunk currently being handed out, record by record.
     cur: std::vec::IntoIter<Record>,
     /// Set once the stream has yielded its last record or reported its error, so a second call
     /// cannot block on a channel whose sender is gone.
     done: bool,
-    /// The reader thread, joined on drop after `rx` is released.
+    /// The reader thread, joined on drop unless a streamed input can still block it.
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -1152,6 +1171,8 @@ impl RecordStream {
     /// item rather than at construction; the caller sees it on the first [`Self::next_record`].
     fn spawn(path: std::path::PathBuf, nt4: bool) -> Self {
         let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Vec<Record>>>(STREAM_CHUNK_DEPTH);
+        let streamed = path == std::path::Path::new("-")
+            || !std::fs::metadata(&path).is_ok_and(|m| m.is_file());
         let handle = std::thread::spawn(move || {
             let mut reader = match FastqReader::from_path(&path) {
                 Ok(r) if nt4 => r.nt4(),
@@ -1192,6 +1213,7 @@ impl RecordStream {
         });
         Self {
             rx: Some(rx),
+            streamed,
             cur: Vec::new().into_iter(),
             done: false,
             handle: Some(handle),
@@ -1228,7 +1250,10 @@ impl Drop for RecordStream {
         // Order matters: releasing the receiver is what unblocks a thread parked in `send`, so it
         // has to happen before the join or an early return from `next_batch` would deadlock.
         self.rx = None;
-        if let Some(h) = self.handle.take() {
+        // A peer can fail while a nonregular producer is blocked opening or reading its stream.
+        // Drop its handle without joining in that case, since the caller cannot cancel the I/O.
+        let Some(h) = self.handle.take() else { return };
+        if !self.streamed || self.done || h.is_finished() {
             let _ = h.join();
         }
     }
@@ -1242,12 +1267,18 @@ impl Drop for RecordStream {
 ///
 /// Each file is parsed on its own thread ([`RecordStream`]); this struct is the consumer that
 /// interleaves them and applies the `-K` rule. See [`RecordStream`] for why.
+///
+/// Dropping this reader closes its queues. If a nonregular input such as a FIFO or stdin is
+/// still being opened or read, its detached worker may keep its thread, file handle and buffered
+/// data until it finishes or tries to send again. Dropping this reader cannot cancel that I/O.
 pub struct PairedFastqReader {
     /// The R1 (first-in-pair, SAM FLAG 0x40) file. Read one record per pair.
     r1: RecordStream,
     /// The R2 (second-in-pair, SAM FLAG 0x80) file. Advanced in lockstep with `r1`: the two are
     /// always at the same ordinal record, which is the only thing that makes the pairing correct.
     r2: RecordStream,
+    /// An invalid R1 was consumed without advancing R2, so the streams cannot be resumed.
+    invalid_r1: bool,
 }
 
 impl PairedFastqReader {
@@ -1269,6 +1300,7 @@ impl PairedFastqReader {
         Ok(Self {
             r1: RecordStream::spawn(p1.as_ref().to_path_buf(), nt4),
             r2: RecordStream::spawn(p2.as_ref().to_path_buf(), nt4),
+            invalid_r1: false,
         })
     }
 
@@ -1284,19 +1316,33 @@ impl PairedFastqReader {
     /// # Returns
     ///
     /// One `(R1, R2)` tuple per fragment, in file order; empty at EOF. [`Error::Fastq`] if one
-    /// file runs out before the other, or if the two reads of a pair have different names.
+    /// file runs out before the other, the names differ, or an explicit mate label is incorrect.
+    /// After an invalid R1 label, discard this reader because it has not advanced R2.
     pub fn next_batch(&mut self, k_batch: usize) -> Result<Vec<(Record, Record)>> {
+        if self.invalid_r1 {
+            return Err(Error::Fastq(
+                "cannot resume paired FASTQ input after an incorrect R1 label".into(),
+            ));
+        }
         // Invariant at the top of each iteration: `batch` holds the pairs read so far (both files
         // sit at the same ordinal record), `bases_so_far` is the sum of both mates' `seq.len()`
         // over those pairs, and is still below `k_batch`.
         let mut batch = Vec::new();
         let mut bases_so_far = 0usize;
         while bases_so_far < k_batch {
-            // Rust: both files are advanced, then the PAIR of answers is matched at once. The three
+            // Validate R1 before waiting on R2, whose producer may still have the stream open.
+            let mate1 = self.r1.next_record()?;
+            if let Some(record) = &mate1 {
+                if let Err(error) = record.check_mate_label(1) {
+                    self.invalid_r1 = true;
+                    return Err(error);
+                }
+            }
+            // Both files are advanced, then the PAIR of answers is matched at once. The three
             // arms below cover all four combinations, and the compiler refuses the code if one is
             // left out. That exhaustiveness is what guarantees the "one file ran out early" case
             // cannot be forgotten, which is the case that would otherwise emit mis-mated records.
-            match (self.r1.next_record()?, self.r2.next_record()?) {
+            match (mate1, self.r2.next_record()?) {
                 // Both files yielded: `mate1` is the R1 read, `mate2` the R2 read of one fragment.
                 // They are paired by POSITION, so a lost record shows up only here, as a name
                 // mismatch. Same refusal and wording as bwa's `mem_sam_pe`.
@@ -1308,6 +1354,7 @@ impl PairedFastqReader {
                             String::from_utf8_lossy(mate2.name())
                         )));
                     }
+                    mate2.check_mate_label(2)?;
                     bases_so_far += mate1.seq_len() + mate2.seq_len();
                     batch.push((mate1, mate2));
                 }
@@ -1359,7 +1406,7 @@ impl InterleavedFastqReader {
     /// # Returns
     ///
     /// One `(R1, R2)` tuple per fragment in file order; empty at EOF. [`Error::Fastq`] on an odd
-    /// trailing record or on two adjacent records whose QNAMEs differ.
+    /// trailing record, differing QNAMEs, or an incorrect explicit mate label.
     pub fn next_batch(&mut self, k_batch: usize) -> Result<Vec<(Record, Record)>> {
         // Invariant at the top of each iteration: `inner` sits on an EVEN record index (a pair
         // boundary), `batch` holds the pairs consumed so far, and `bases_so_far` is their summed
@@ -1388,6 +1435,8 @@ impl InterleavedFastqReader {
                     String::from_utf8_lossy(mate2.name())
                 )));
             }
+            mate1.check_mate_label(1)?;
+            mate2.check_mate_label(2)?;
             bases_so_far += mate1.seq_len() + mate2.seq_len();
             batch.push((mate1, mate2));
         }
@@ -1455,6 +1504,37 @@ fn split_id(id: &[u8]) -> (&[u8], Option<&[u8]>) {
     // writes `@r1  BX:Z:A` as `\t BX:Z:A`.
     let comment = id.get(name_end + 1..).filter(|c| !c.is_empty());
     (name, comment)
+}
+
+/// Inspect only unambiguous /1, /2 and CASAVA labels. Keep SAM name and comment intact.
+fn mate_labels(id: &[u8], name_len: usize, comment: Option<&[u8]>) -> u8 {
+    let suffix = match id.get(name_len..) {
+        Some([b'/', digit @ (b'1' | b'2'), rest @ ..])
+            if rest.first().is_none_or(|&b| b <= b' ') =>
+        {
+            digit - b'0'
+        }
+        _ => 0,
+    };
+    let Some(comment) = comment else {
+        return suffix;
+    };
+    let comment = comment.trim_ascii_start();
+    let comment = &comment[..first_le_space(comment)];
+    let [digit @ (b'1' | b'2'), b':', b'Y' | b'N', b':', rest @ ..] = comment else {
+        return suffix;
+    };
+    let Some(separator) = rest.iter().position(|&b| b == b':') else {
+        return suffix;
+    };
+    if separator != 0
+        && rest[..separator].iter().all(u8::is_ascii_digit)
+        && !rest[separator + 1..].contains(&b':')
+    {
+        suffix | (digit - b'0')
+    } else {
+        suffix
+    }
 }
 
 /// Length of the read-number suffix bwa trims: the `/` and the single digit after it.
@@ -1631,6 +1711,34 @@ mod tests {
             writeln!(f, "@{prefix}{i}\nACGT\n+\nIIII").unwrap();
         }
         p
+    }
+
+    #[test]
+    fn paired_reader_cannot_resume_after_an_invalid_r1_label() {
+        let dir = std::env::temp_dir().join(format!("bwa4_pe_invalid_r1_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p1 = dir.join("r1.fq");
+        let p2 = dir.join("r2.fq");
+        // A repeated QNAME means that retrying with the unconsumed R2 could otherwise pair
+        // records from different fragments even though their names and labels agree.
+        std::fs::write(&p1, b"@r/2\nAAAA\n+\nIIII\n@r/1\nCCCC\n+\nIIII\n").unwrap();
+        std::fs::write(&p2, b"@r/2\nGGGG\n+\nIIII\n@r/2\nTTTT\n+\nIIII\n").unwrap();
+        {
+            let mut reader = PairedFastqReader::from_paths(p1, p2, false).unwrap();
+            let Err(first) = reader.next_batch(8) else {
+                panic!("the invalid R1 label was accepted");
+            };
+            assert!(first
+                .to_string()
+                .contains("incorrect explicit mate label for input R1"));
+            let Err(retry) = reader.next_batch(8) else {
+                panic!("the reader resumed after consuming only R1");
+            };
+            assert!(retry
+                .to_string()
+                .contains("cannot resume paired FASTQ input"));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The two mate files are parsed on separate threads, so the property that matters is that the
@@ -1989,5 +2097,154 @@ mod tests {
         assert_eq!(split_id(b"read1   "), (&b"read1"[..], Some(&b"  "[..])));
         assert_eq!(split_id(b"r\t BX:Z:A"), (&b"r"[..], Some(&b" BX:Z:A"[..])));
         assert_eq!(split_id(b"read/12"), (&b"read/12"[..], None));
+    }
+
+    /// A coupled writer fills ahead on R2 before resuming R1. The reader needs enough read-ahead
+    /// to let that writer progress while preserving positional pairing and -K boundaries.
+    #[cfg(unix)]
+    #[test]
+    fn paired_fifo_refill_preserves_order_and_batch_boundaries() {
+        use std::process::Command;
+        use std::time::{Duration, Instant, SystemTime};
+
+        // Keep the blocking opens, reads and writes in a child that can be killed as a unit.
+        const CHILD_DIR: &str = "BWA4_TEST_FIFO_REFILL_CHILD_DIR";
+        if let Some(dir) = std::env::var_os(CHILD_DIR) {
+            let dir = std::path::Path::new(&dir);
+            check_paired_fifo_refill(dir);
+            std::fs::write(dir.join("passed"), []).unwrap();
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let name = concat!(
+            module_path!(),
+            "::paired_fifo_refill_preserves_order_and_batch_boundaries"
+        )
+        .split_once("::")
+        .unwrap()
+        .1;
+        let nonce = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "bwa4_pe_fifo_refill_{}_{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let result = Command::new(exe)
+            .arg("--exact")
+            .arg(name)
+            .arg("--nocapture")
+            .env(CHILD_DIR, &dir)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .and_then(|mut child| {
+                let deadline = Instant::now() + Duration::from_secs(20);
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(status)) => return Ok(status),
+                        Ok(None) if Instant::now() < deadline => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        result => {
+                            // A child can exit between try_wait and kill. Reap it either way.
+                            let _ = child.kill();
+                            child.wait()?;
+                            return Err(result.err().unwrap_or_else(|| {
+                                std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "paired FIFO refill stalled",
+                                )
+                            }));
+                        }
+                    }
+                }
+            });
+        let ran = dir.join("passed").is_file();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(
+            result.unwrap().success() && ran,
+            "paired FIFO refill test failed in child"
+        );
+    }
+
+    #[cfg(unix)]
+    fn check_paired_fifo_refill(dir: &std::path::Path) {
+        use std::process::Command;
+        use std::sync::mpsc;
+
+        const PAIRS: usize = 6_500;
+        let paths = [dir.join("r1.fq"), dir.join("r2.fq")];
+        for path in &paths {
+            assert!(Command::new("mkfifo")
+                .args(["-m", "600"])
+                .arg(path)
+                .status()
+                .unwrap()
+                .success());
+        }
+
+        let reader = PairedFastqReader::from_paths(&paths[0], &paths[1], false).unwrap();
+        let read_pairs = |mut reader: PairedFastqReader| {
+            let mut seen = 0;
+            loop {
+                // 150 bases per mate make nine-pair batches that cross the FIFO chunk edge.
+                let batch = reader.next_batch(2_700).unwrap();
+                if batch.is_empty() {
+                    break;
+                }
+                assert_eq!(batch.len(), (PAIRS - seen).min(9));
+                for (offset, (r1, r2)) in batch.iter().enumerate() {
+                    let name = format!("read{}", seen + offset);
+                    assert_eq!(r1.name(), name.as_bytes());
+                    assert_eq!(r2.name(), name.as_bytes());
+                    assert_eq!(r1.seq(), &[b'A'; 150]);
+                    assert_eq!(r2.seq(), &[b'C'; 150]);
+                }
+                seen += batch.len();
+            }
+            seen
+        };
+
+        fn write_chunk(
+            file: &mut std::fs::File,
+            range: std::ops::Range<usize>,
+            mate: u8,
+            base: char,
+        ) {
+            let seq: String = std::iter::repeat_n(base, 150).collect();
+            let qual = "I".repeat(150);
+            for i in range {
+                writeln!(file, "@read{i}/{mate}\n{seq}\n+\n{qual}").unwrap();
+            }
+        }
+
+        let (r2_done_tx, r2_done_rx) = mpsc::channel();
+        let r1_path = paths[0].clone();
+        let r1_writer = std::thread::spawn(move || {
+            let mut r1 = std::fs::OpenOptions::new()
+                .write(true)
+                .open(r1_path)
+                .unwrap();
+            // The extra records let needletail fill its read buffer after record 2,048.
+            write_chunk(&mut r1, 0..2_100, 1, 'A');
+            r2_done_rx.recv().unwrap();
+            write_chunk(&mut r1, 2_100..PAIRS, 1, 'A');
+        });
+        let r2_writer = std::thread::spawn(move || {
+            let mut r2 = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&paths[1])
+                .unwrap();
+            write_chunk(&mut r2, 0..2_100, 2, 'C');
+            // More than one refill is needed before R1 can resume.
+            write_chunk(&mut r2, 2_100..PAIRS, 2, 'C');
+            r2_done_tx.send(()).unwrap();
+        });
+
+        assert_eq!(read_pairs(reader), PAIRS);
+        r1_writer.join().unwrap();
+        r2_writer.join().unwrap();
     }
 }

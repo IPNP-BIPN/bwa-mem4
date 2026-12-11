@@ -4,6 +4,18 @@ Suivi de la traine de parite. Chaque entree : champ concerne, cause, statut, pla
 
 ## Acceptees (par conception)
 
+- **Reads apparies : refus du meme fichier et des numeros de mate incompatibles. ACCEPTE (#152/#153).**
+  Avec deux fichiers, MEM4 refuse deux chemins vers le meme fichier ordinaire ou le meme FIFO
+  Unix, y compris via l'entree standard sur Unix. Avec deux fichiers ou en mode `-p`, il refuse
+  un suffixe `/1` ou `/2` ou un champ CASAVA complet qui contredit la position du read. Ces refus
+  evitent de produire des paires incorrectes. Les reads sans indication restent acceptes.
+  Mesure avec l'archive Linux officielle bwa-mem2 v2.3 (banniere `2.2.1`), `testdata/tiny` et
+  une paire synthetique par cas. Pour le meme fichier passe deux fois, les suffixes inverses et
+  les champs CASAVA inverses (`2:N:0:ACGT` puis `1:N:0:ACGT`), MEM2 sort en 0 et emet deux
+  records SAM apparies. Les deux inversions ont ete mesurees avec deux fichiers et avec `-p`.
+  MEM4 sort en 1 sans record dans les cinq cas. Les controles bien etiquetes et sans etiquette
+  sortent en 0 et emettent les deux mates dans les deux outils et les deux modes.
+
 - **Mode `--meth` : l'oracle est bwa-mem3 0.18, pas bwa-mem2.** bwa-mem2 n'a pas de mode
   methylation. Parite octet a octet avec bwa-mem3 0.18 via `scripts/meth_oracle_diff.sh` ; les
   ecarts restants (hors jeu de test) sont listes dans `docs/meth-mode.md`.

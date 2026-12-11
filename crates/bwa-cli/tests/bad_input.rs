@@ -84,6 +84,429 @@ fn copy_index(dir: &Path) -> PathBuf {
 }
 
 #[test]
+fn paired_input_refuses_duplicate_stdin_before_output() {
+    let (dir, r1) = scratch("duplicate_stdin");
+    let prefix = tiny();
+    let output = dir.join("output.sam");
+    std::fs::write(&output, b"sentinel").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_bwa-mem4"))
+        .arg("mem")
+        .args([
+            "-o".as_ref(),
+            output.as_os_str(),
+            prefix.as_os_str(),
+            "-".as_ref(),
+            "-".as_ref(),
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_refused(&out, "R1 and R2 refer to the same file");
+    assert_eq!(std::fs::read(&output).unwrap(), b"sentinel");
+
+    // One stdin stream and one distinct regular file remain valid paired inputs.
+    let reads = std::fs::read(&r1).unwrap();
+    let out = mem_with_stdin(&[prefix.as_os_str(), "-".as_ref(), r1.as_os_str()], &reads);
+    assert!(out.status.success(), "{:?}", out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        stdout.lines().filter(|line| !line.starts_with('@')).count(),
+        2
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn paired_input_refuses_duplicate_fifo_and_symlink_before_output() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("reads.fq");
+    make_fifo(&fifo);
+    let alias = dir.path().join("alias.fq");
+    symlink(&fifo, &alias).unwrap();
+    let (input, _writer) = open_fifo_control(&fifo);
+    for (r1, r2, stdin) in [
+        (fifo.as_path(), fifo.as_path(), Stdio::null()),
+        (fifo.as_path(), alias.as_path(), Stdio::null()),
+        (Path::new("-"), alias.as_path(), Stdio::from(input)),
+    ] {
+        assert_same_mate_refused(dir.path(), r1, r2, stdin);
+    }
+}
+
+#[cfg(unix)]
+fn make_fifo(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: c_path is NUL-terminated and remains live for the call.
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+}
+
+#[cfg(unix)]
+fn open_fifo_control(path: &Path) -> (std::fs::File, std::fs::File) {
+    use std::os::unix::fs::OpenOptionsExt;
+    // Open the read end without waiting for a writer, then keep a writer alive for the test.
+    let input = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .unwrap();
+    let writer = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    (input, writer)
+}
+
+#[cfg(unix)]
+fn assert_same_mate_refused(dir: &Path, r1: &Path, r2: &Path, stdin: Stdio) {
+    let prefix = tiny();
+    let output = dir.join("output.sam");
+    std::fs::write(&output, b"sentinel").unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_bwa-mem4"))
+        .arg("mem")
+        .args([
+            "-o".as_ref(),
+            output.as_os_str(),
+            prefix.as_os_str(),
+            r1.as_os_str(),
+            r2.as_os_str(),
+        ])
+        .stdin(stdin)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let out = wait_for_input_error(child);
+    assert_refused(&out, "R1 and R2 refer to the same file");
+    assert_eq!(std::fs::read(&output).unwrap(), b"sentinel");
+}
+
+#[cfg(unix)]
+fn wait_for_input_error(mut child: std::process::Child) -> Output {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            child.wait().unwrap();
+            panic!("mate input blocked instead of being rejected");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    child.wait_with_output().unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn paired_input_refuses_stdin_alias_of_regular_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("reads.fq");
+    std::fs::write(&path, b"@r\nACGT\n+\nIIII\n").unwrap();
+    for (r1, r2) in [
+        (Path::new("-"), path.as_path()),
+        (path.as_path(), Path::new("-")),
+    ] {
+        let stdin = Stdio::from(std::fs::File::open(&path).unwrap());
+        assert_same_mate_refused(dir.path(), r1, r2, stdin);
+    }
+    let distinct = dir.path().join("distinct.fq");
+    std::fs::copy(&path, &distinct).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_bwa-mem4"))
+        .arg("mem")
+        .arg(tiny())
+        .arg("-")
+        .arg(path)
+        .stdin(std::fs::File::open(distinct).unwrap())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", out.stderr);
+    assert_eq!(
+        out.stdout
+            .split(|&byte| byte == b'\n')
+            .filter(|line| !line.is_empty() && line[0] != b'@')
+            .count(),
+        2
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn paired_r1_label_error_returns_before_reading_underfilled_r2() {
+    let dir = tempfile::tempdir().unwrap();
+    let r1 = dir.path().join("r1.fq");
+    let r2 = dir.path().join("r2.fq");
+    std::fs::write(&r1, b"@r/2\nACGT\n+\nIIII\n").unwrap();
+    make_fifo(&r2);
+    let (_input, mut writer) = open_fifo_control(&r2);
+    writer.write_all(b"@r/2\nACGT\n+\nIIII\n").unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_bwa-mem4"))
+        .arg("mem")
+        .arg(tiny())
+        .args([r1, r2])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let out = wait_for_input_error(child);
+    assert_refused(&out, "incorrect explicit mate label for input R1");
+    assert!(out
+        .stdout
+        .split(|&byte| byte == b'\n')
+        .all(|line| line.is_empty() || line[0] == b'@'));
+}
+
+#[cfg(unix)]
+#[test]
+fn paired_fifo_label_error_returns_before_writer_eof() {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc};
+    use std::time::{Duration, Instant};
+
+    let (dir, _) = scratch("fifo_label_error");
+    let paths = [dir.join("r1.fq"), dir.join("r2.fq")];
+    for path in &paths {
+        make_fifo(path);
+    }
+    let mut child = Command::new(env!("CARGO_BIN_EXE_bwa-mem4"))
+        .arg("mem")
+        .args(["-t", "2"])
+        .args([
+            tiny().as_os_str(),
+            paths[0].as_os_str(),
+            paths[1].as_os_str(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let release = Arc::new(AtomicBool::new(false));
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let writers: Vec<_> = paths
+        .into_iter()
+        .enumerate()
+        .map(|(index, path)| {
+            let release = Arc::clone(&release);
+            let ready_tx = ready_tx.clone();
+            std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let mut file = loop {
+                    match std::fs::OpenOptions::new()
+                        .write(true)
+                        .custom_flags(libc::O_NONBLOCK)
+                        .open(&path)
+                    {
+                        Ok(file) => break file,
+                        Err(e)
+                            if e.raw_os_error() == Some(libc::ENXIO)
+                                && Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(e) => panic!("FIFO writer open failed: {e}"),
+                    }
+                };
+                // Fill more than one chunk so the first can be published while the FIFO stays
+                // open. An early BrokenPipe means the command already exited as intended.
+                'records: for i in 0..4097 {
+                    let label = if index == 1 && i == 0 { 1 } else { index + 1 };
+                    let record = format!(
+                        "@r{i}/{label}\n{}\n+\n{}\n",
+                        "A".repeat(150),
+                        "I".repeat(150)
+                    );
+                    let mut data = record.as_bytes();
+                    while !data.is_empty() {
+                        match file.write(data) {
+                            Ok(n) => data = &data[n..],
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
+                                break 'records;
+                            }
+                            Err(e) => panic!("FIFO writer failed: {e}"),
+                        }
+                    }
+                }
+                ready_tx.send(()).unwrap();
+                while !release.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            })
+        })
+        .collect();
+    let prepared = (0..2).all(|_| ready_rx.recv_timeout(Duration::from_secs(15)).is_ok());
+    if !prepared {
+        release.store(true, Ordering::Release);
+        if child.try_wait().unwrap().is_none() {
+            child.kill().unwrap();
+        }
+        child.wait().unwrap();
+        for writer in writers {
+            let _ = writer.join();
+        }
+        panic!("FIFO writers could not deliver the first chunk");
+    }
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let exited = loop {
+        if child.try_wait().unwrap().is_some() {
+            break true;
+        }
+        if Instant::now() >= deadline {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    release.store(true, Ordering::Release);
+    for writer in writers {
+        writer.join().unwrap();
+    }
+    if !exited && child.try_wait().unwrap().is_none() {
+        child.kill().unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(exited, "validation waited for FIFO writer EOF");
+    assert_refused(&out, "incorrect explicit mate label");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        stdout.lines().filter(|line| !line.starts_with('@')).count(),
+        0
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn paired_input_refuses_file_aliases() {
+    let (dir, r1) = scratch("mate_alias");
+    let link = dir.join("hardlink.fq");
+    std::fs::hard_link(&r1, &link).unwrap();
+    let prefix = tiny();
+    let output = dir.join("output.sam");
+    std::fs::write(&output, b"sentinel").unwrap();
+    for r2 in [&r1, &link] {
+        let out = mem(&[
+            "-o".as_ref(),
+            output.as_os_str(),
+            prefix.as_os_str(),
+            r1.as_os_str(),
+            r2.as_os_str(),
+        ]);
+        assert_refused(&out, "R1 and R2 refer to the same file");
+        assert_eq!(std::fs::read(&output).unwrap(), b"sentinel");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn paired_input_checks_explicit_roles_without_requiring_labels() {
+    let (dir, r1) = scratch("mate_labels");
+    let r2 = dir.join("mate.fq");
+    let [read1, read2] = mate_role_reads();
+    let prefix = tiny();
+    for (first, second, accepted) in [
+        ("r/1", "r/2", true),
+        ("r 1:N:0:ACGT+TGCA", "r 2:Y:0:", true),
+        ("r", "r", true),
+        ("r/3 2:other", "r/3", true),
+        ("r/1", "r", true),
+        ("r/2", "r/1", false),
+        ("r/1", "r/1", false),
+        ("r 2:N:0:1", "r 1:N:0:1", false),
+        ("r", "r 1:N:0:1", false),
+        ("r/1 2:N:0:1", "r/2", false),
+    ] {
+        std::fs::write(&r1, read1.replacen("@r", &format!("@{first}"), 1)).unwrap();
+        std::fs::write(&r2, read2.replacen("@r", &format!("@{second}"), 1)).unwrap();
+        let out = mem(&[prefix.as_os_str(), r1.as_os_str(), r2.as_os_str()]);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let records: Vec<_> = stdout
+            .lines()
+            .filter(|line| !line.starts_with('@'))
+            .collect();
+        if accepted {
+            assert!(out.status.success(), "{first}, {second}: {:?}", out.stderr);
+            assert_sam_mate_roles(&records);
+        } else {
+            assert_refused(&out, "incorrect explicit mate label");
+            assert!(records.is_empty());
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn interleaved_input_checks_explicit_roles_without_requiring_labels() {
+    let (dir, reads) = scratch("interleaved_mate_labels");
+    let [read1, read2] = mate_role_reads();
+    let prefix = tiny();
+    for (first, second, accepted) in [
+        ("r/1", "r/2", true),
+        ("r 1:N:0:ACGT", "r 2:N:0:ACGT", true),
+        ("r", "r", true),
+        ("r/1", "r", true),
+        ("r/3 2:other", "r/3", true),
+        ("r/2", "r/1", false),
+        ("r/1", "r/1", false),
+        ("r 2:N:0:ACGT", "r 1:N:0:ACGT", false),
+        ("r", "r 1:N:0:ACGT", false),
+        ("r/1 2:N:0:ACGT", "r/2", false),
+    ] {
+        let pair = format!(
+            "{}{}",
+            read1.replacen("@r", &format!("@{first}"), 1),
+            read2.replacen("@r", &format!("@{second}"), 1)
+        );
+        std::fs::write(&reads, pair).unwrap();
+        let out = mem(&["-p".as_ref(), prefix.as_os_str(), reads.as_os_str()]);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let records: Vec<_> = stdout
+            .lines()
+            .filter(|line| !line.starts_with('@'))
+            .collect();
+        if accepted {
+            assert!(out.status.success(), "{first}, {second}: {:?}", out.stderr);
+            assert_sam_mate_roles(&records);
+        } else {
+            assert_refused(&out, "incorrect explicit mate label");
+            assert!(records.is_empty());
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Distinct inward-facing mates with known zero-based starts on the tiny reference.
+fn mate_role_reads() -> [String; 2] {
+    use bwa_core::dna::{comp2, nt4};
+
+    let fasta = std::fs::read_to_string(tiny()).unwrap();
+    let reference: String = fasta.lines().skip(1).collect();
+    let first = &reference[1000..1150];
+    let second: String = reference[1350..1500]
+        .bytes()
+        .rev()
+        .map(|base| char::from(b"ACGTN"[usize::from(comp2(nt4(base)))]))
+        .collect();
+    assert_ne!(first, second);
+    let quality = "I".repeat(150);
+    [
+        format!("@r\n{first}\n+\n{quality}\n"),
+        format!("@r\n{second}\n+\n{quality}\n"),
+    ]
+}
+
+fn assert_sam_mate_roles(records: &[&str]) {
+    assert_eq!(records.len(), 2);
+    // Positions distinguish the mates even when their normalized QNAMEs are identical.
+    for (record, (role, position)) in records.iter().zip([(0x40, "1001"), (0x80, "1351")]) {
+        let fields: Vec<_> = record.split('\t').collect();
+        assert_eq!(fields[0], "r");
+        let flag: u16 = fields[1].parse().unwrap();
+        assert_eq!(flag & (0x1 | 0x4 | 0x40 | 0x80), 0x1 | role, "{record}");
+        assert_eq!(fields[3], position, "{record}");
+    }
+}
+
+#[test]
 fn embedded_and_cli_reader_start_produce_the_same_records() {
     use bwa_mem4::cmd_mem::{run, MemArgs};
 
