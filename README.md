@@ -394,6 +394,12 @@ run).
 
 ## Installing
 
+From [Bioconda](https://anaconda.org/bioconda/bwa-mem4), for Linux and macOS, x86_64 and arm64:
+
+```sh
+conda install -c conda-forge -c bioconda bwa-mem4
+```
+
 Prebuilt binaries for Linux and macOS, x86_64 and arm64, are attached to each
 [release](https://github.com/IPNP-BIPN/bwa-mem4/releases), with a `SHA256SUMS` file:
 
