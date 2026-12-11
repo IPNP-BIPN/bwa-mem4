@@ -355,6 +355,10 @@ pub fn load(
             );
             continue;
         }
+        if !cigar.iter().any(|&c| op_is_aligned(c & 0xf)) {
+            bad(&mut sk, lineno, format!("{name} (no aligned bases)"));
+            continue;
+        }
         if bed
             .as_ref()
             .is_some_and(|b| excluded_footprint(b, trid, pos - 1, pos - 1 + rspan))

@@ -1076,6 +1076,87 @@ fn alt_sidecar_is_read_strictly_unless_j() {
 }
 
 #[test]
+fn alt_projection_skips_cigars_without_aligned_bases() {
+    let dir = tempfile::tempdir().unwrap();
+    let reference = dir.path().join("ref.fa");
+    let reads = dir.path().join("read.fq");
+    let sequence: String = std::fs::read_to_string(tiny())
+        .unwrap()
+        .lines()
+        .skip(1)
+        .flat_map(str::chars)
+        .take(5000)
+        .collect();
+    // Give the ALT read a better score at its source than at the direct primary hit.
+    let mut alt = sequence.as_bytes().to_vec();
+    for base in alt[1010..1150].iter_mut().step_by(20) {
+        *base = if *base == b'A' { b'C' } else { b'A' };
+    }
+    let alt = std::str::from_utf8(&alt).unwrap();
+    let fasta = format!(">primary\n{sequence}\n>alt\n{alt}\n");
+    std::fs::write(&reference, fasta).unwrap();
+    std::fs::write(
+        &reads,
+        format!("@r\n{}\n+\n{}\n", &alt[1000..1150], "I".repeat(150)),
+    )
+    .unwrap();
+    let indexed = Command::new(env!("CARGO_BIN_EXE_bwa-mem4"))
+        .arg("index")
+        .arg(&reference)
+        .output()
+        .unwrap();
+    assert!(indexed.status.success(), "{indexed:?}");
+    let sidecar = reference.with_extension("fa.alt");
+    let run = |mode: &str, bed: Option<&Path>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_bwa-mem4"));
+        cmd.args(["mem", "--alt-project", mode]);
+        if let Some(bed) = bed {
+            cmd.arg("--alt-project-exclude-bed").arg(bed);
+        }
+        cmd.arg(&reference).arg(&reads).output().unwrap()
+    };
+    let all_soft = "alt\t0\tprimary\t101\t255\t5000S\t*\t0\t0\t*\t*\n";
+    let insertion_deletion = "alt\t0\tprimary\t101\t255\t5000I1D\t*\t0\t0\t*\t*\n";
+    let partial = "alt\t0\tprimary\t101\t255\t100S4900M\t*\t0\t0\t*\t*\n";
+    let bed = dir.path().join("exclude.bed");
+    std::fs::write(&bed, "primary\t100\t101\n").unwrap();
+    for mode in ["keep-alt", "primary"] {
+        for invalid in [all_soft, insertion_deletion] {
+            std::fs::write(&sidecar, invalid).unwrap();
+            let out = run(mode, None);
+            assert_refused(&out, "no aligned bases");
+            assert_refused(&out, "has a usable alignment");
+            assert!(out.stdout.is_empty());
+        }
+
+        // The deletion at POS 101 overlaps the BED but cannot count as a usable exclusion.
+        std::fs::write(&sidecar, insertion_deletion).unwrap();
+        let out = run(mode, Some(&bed));
+        assert_refused(&out, "no aligned bases");
+        assert_refused(&out, "has a usable alignment");
+        assert!(out.stdout.is_empty());
+
+        std::fs::write(&sidecar, partial).unwrap();
+        let valid = run(mode, None);
+        assert!(valid.status.success(), "{valid:?}");
+        std::fs::write(&sidecar, format!("{all_soft}{partial}")).unwrap();
+        let mixed = run(mode, None);
+        assert!(mixed.status.success(), "{mixed:?}");
+        assert!(String::from_utf8_lossy(&mixed.stderr).contains("no aligned bases"));
+        let sam = std::str::from_utf8(&mixed.stdout).unwrap();
+        let mut records = sam.lines().filter(|line| !line.starts_with('@'));
+        let fields: Vec<_> = records.next().unwrap().split('\t').collect();
+        assert_eq!(fields[0], "r");
+        assert_eq!(fields[1].parse::<u16>().unwrap() & 0x904, 0, "{sam}");
+        assert_eq!(&fields[2..4], &["primary", "1001"], "{sam}");
+        assert!(fields[11..].contains(&"XL:Z:alt"), "{sam}");
+        assert!(records.next().is_none(), "{sam}");
+        // The command line of the mixed and valid-only runs is identical.
+        assert_eq!(mixed.stdout, valid.stdout);
+    }
+}
+
+#[test]
 fn index_with_prefix_keeps_the_alt_sidecar() {
     let (dir, _) = scratch("alt_index_p");
     let fa = dir.join("ref.fa");
