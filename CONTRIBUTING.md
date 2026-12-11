@@ -19,10 +19,10 @@ after it, and branches, CI and releases are in [RELEASING.md](RELEASING.md). The
 - **Open an issue before a pull request**, unless you are in one of the groups listed under
   [Who can open a pull request](#who-can-open-a-pull-request). Pull requests that nobody invited may
   be closed without review.
-- **AI-assisted work is accepted, and is the norm in bwa-mem4, but a person is responsible for every
-  issue and pull request.** That person must understand the change, make its decisions and stand
-  behind it. AI-generated pull requests without significant evidence of human engagement will be
-  closed.
+- **AI-assisted work is allowed under a strict [AI policy](AI_POLICY.md).** A named person answers for
+  every line, discloses every tool used, stands behind the description and review replies, and
+  runs the parity gates themselves. Violations get the contribution closed; a false disclosure gets
+  the account blocked.
 - **We treat a pull request as a detailed description of a problem plus one possible solution**,
   not as a request to merge that code. We may ask for major changes, or write our own version and
   credit you for it.
@@ -75,11 +75,13 @@ option doesn't settle that decision; a comment on the issue arguing for one migh
 
 ### AI-assisted contributions
 
-We use AI coding tools ourselves and expect you will too. What we need is evidence that a person
-understood the problem, made the decisions and checked the result. Pull requests without
-significant evidence of human engagement will be closed without review.
+AI-assisted contributions are governed by [AI_POLICY.md](AI_POLICY.md), which is binding and
+overrides this page where it is stricter. Read it before you open anything. In short: disclosure in
+the pull request template's **AI use** field is mandatory, the description and review
+replies must state your own reasons and decisions, you run and report the checks yourself, and agent-submitted work is closed.
 
-Signs that a pull request lacks it:
+Even with honest disclosure, a pull request without significant evidence of human engagement is
+closed without review. Signs that it lacks it:
 
 - the description restates the diff but doesn't explain why the change is needed;
 - the pull request template's prompts are left unanswered;
@@ -88,10 +90,6 @@ Signs that a pull request lacks it:
 - its performance claims come without the hardware, thread count and data they were measured on;
 - the author can't discuss the change in their own words during review;
 - it is one of a batch of similar pull requests opened across many projects at once.
-
-Evidence of engagement looks like: explaining in your own words why the change is needed and who it
-affects; describing the choices you made and the alternatives you rejected; saying what you checked
-yourself, beyond the tests the change adds; and answering review yourself.
 
 ### What a pull request that fits looks like
 

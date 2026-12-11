@@ -18,6 +18,9 @@ If you'd like to fix this yourself, describe the change you propose under "Propo
 ### Proposed change (optional)
 <!-- How you would fix it, and whether it would change any output or accepted input relative to bwa-mem2. -->
 
+### AI use
+<!-- "none", or which tool helped write or diagnose this and how. Reports a tool produced without a reproduction you ran yourself are closed; see AI_POLICY.md. -->
+
 ### Environment
 * bwa-mem4 version (`bwa-mem4 version`):
 * bwa-mem2 version, if compared:
