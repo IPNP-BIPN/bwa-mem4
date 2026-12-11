@@ -73,6 +73,30 @@ fn assert_output_alias_refused(
     assert_eq!(std::fs::read(reads).unwrap(), before, "reads were changed");
 }
 
+#[cfg(feature = "hts-output")]
+fn mem_with_reference(output: &Path, reference: &Path, prefix: &Path, reads: &Path) -> Output {
+    mem(&[
+        "--reference".as_ref(),
+        reference.as_os_str(),
+        "-o".as_ref(),
+        output.as_os_str(),
+        prefix.as_os_str(),
+        reads.as_os_str(),
+    ])
+}
+
+#[cfg(feature = "hts-output")]
+fn assert_reference_alias_refused(output: &Path, reference: &Path, prefix: &Path, reads: &Path) {
+    let before = std::fs::read(reference).unwrap();
+    let out = mem_with_reference(output, reference, prefix, reads);
+    assert_refused(&out, "same file as --reference");
+    assert_eq!(
+        std::fs::read(reference).unwrap(),
+        before,
+        "reference was changed"
+    );
+}
+
 /// A copy of the tiny index under `dir/t`, for a test to damage.
 fn copy_index(dir: &Path) -> PathBuf {
     let prefix = dir.join("t");
@@ -879,6 +903,153 @@ fn long_read_mode_refuses_output_it_cannot_write() {
         assert_refused(&out, "SAM text only");
         assert!(!path.exists(), "{name}");
     }
+
+    #[cfg(feature = "hts-output")]
+    {
+        let reference = dir.join("reference.bam");
+        std::fs::copy(tiny(), &reference).unwrap();
+        let before = std::fs::read(&reference).unwrap();
+        let out = mem(&[
+            "-x".as_ref(),
+            "ont2d".as_ref(),
+            "--reference".as_ref(),
+            reference.as_os_str(),
+            "-o".as_ref(),
+            reference.as_os_str(),
+            tiny().as_os_str(),
+            fq.as_os_str(),
+        ]);
+        assert_refused(&out, "SAM text only");
+        assert_eq!(std::fs::read(&reference).unwrap(), before);
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[cfg(feature = "hts-output")]
+#[test]
+fn cram_output_protects_the_fasta_behind_htslib_reference_spellings() {
+    let (dir, reads) = scratch("cram_reference_spellings");
+    let prefix = tiny();
+    let tiny_fasta = std::fs::read_to_string(&prefix).unwrap();
+    let mut lines = tiny_fasta.lines();
+    let header = lines.next().unwrap();
+    let sequence: String = lines.collect();
+    let fasta = format!("{header}\n{sequence}\n");
+    let fai = format!(
+        "{}\t{}\t{}\t{}\t{}\n",
+        header.strip_prefix('>').unwrap(),
+        sequence.len(),
+        header.len() + 1,
+        sequence.len(),
+        sequence.len() + 1,
+    );
+
+    // Include a FASTA ending in .fai to check that the delimiter takes precedence over the suffix.
+    let mut cases = vec!["fai", "delimited", "delimited-fai-suffix"];
+    if cfg!(unix) {
+        cases.extend(["uri", "localhost"]);
+    }
+    for case in cases {
+        let filename = if case == "delimited-fai-suffix" {
+            "ref.fai"
+        } else {
+            "ref.fa"
+        };
+        let case_dir = dir.join(case);
+        std::fs::create_dir(&case_dir).unwrap();
+        let reference = case_dir.join(filename);
+        let reference_fai = case_dir.join(format!("{filename}.fai"));
+        std::fs::write(&reference, &fasta).unwrap();
+        std::fs::write(&reference_fai, &fai).unwrap();
+        let arg = match case {
+            "fai" => reference_fai.clone(),
+            "delimited" | "delimited-fai-suffix" => {
+                let custom = case_dir.join("custom.fai");
+                std::fs::write(&custom, &fai).unwrap();
+                PathBuf::from(format!(
+                    "{}##idx##{}",
+                    reference.display(),
+                    custom.display()
+                ))
+            }
+            "uri" => PathBuf::from(format!("file://{}", reference.display())),
+            "localhost" => PathBuf::from(format!("file://localhost{}", reference.display())),
+            _ => unreachable!(),
+        };
+
+        let aliased = case_dir.join("aliased.cram");
+        std::fs::hard_link(&reference, &aliased).unwrap();
+        let out = mem_with_reference(&aliased, &arg, &prefix, &reads);
+        assert_refused(&out, "same file as --reference");
+        assert_eq!(
+            std::fs::read(&reference).unwrap(),
+            fasta.as_bytes(),
+            "{case}"
+        );
+
+        if case == "fai" {
+            let index_alias = case_dir.join("index-alias.cram");
+            std::fs::hard_link(&reference_fai, &index_alias).unwrap();
+            assert_reference_alias_refused(&index_alias, &arg, &prefix, &reads);
+        }
+        // Some HTSlib builds fail to load localhost references after opening the
+        // destination. The alias refusal must precede that writer behavior as well.
+        if case == "localhost" {
+            continue;
+        }
+
+        let distinct = if case == "delimited-fai-suffix" {
+            reference.with_extension("")
+        } else {
+            case_dir.join("distinct.cram")
+        };
+        let output = if case == "delimited-fai-suffix" {
+            PathBuf::from(format!("{}##idx##out.cram", distinct.display()))
+        } else {
+            distinct.clone()
+        };
+        std::fs::write(&distinct, b"old output").unwrap();
+        let out = mem_with_reference(&output, &arg, &prefix, &reads);
+        assert!(
+            out.status.success(),
+            "{case}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            std::fs::read(&distinct).unwrap().starts_with(b"CRAM"),
+            "{case}"
+        );
+        assert_eq!(
+            std::fs::read(&reference).unwrap(),
+            fasta.as_bytes(),
+            "{case}"
+        );
+    }
+
+    // After HTSlib strips the delimiter, `-` is stdout and `./-` is a local file.
+    let dash = dir.join("-");
+    std::fs::write(&dash, &fasta).unwrap();
+    std::fs::write(dir.join("-.fai"), &fai).unwrap();
+    let write = |output| {
+        Command::new(env!("CARGO_BIN_EXE_bwa-mem4"))
+            .current_dir(&dir)
+            .args(["mem", "--reference", "./-"])
+            .arg(format!("-o={output}"))
+            .arg(&prefix)
+            .arg(&reads)
+            .output()
+            .unwrap()
+    };
+    let stdout = write("-##idx##out.cram");
+    assert!(
+        stdout.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stdout.stderr)
+    );
+    assert!(stdout.stdout.starts_with(b"CRAM"));
+    assert_refused(&write("./-##idx##out.cram"), "same file as --reference");
+    assert_eq!(std::fs::read(&dash).unwrap(), fasta.as_bytes());
+
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -910,6 +1081,25 @@ fn output_aliases_are_refused_before_the_reads_change() {
         std::fs::write(&cram, &reads).unwrap();
         let cram_args = ["--reference".as_ref(), cram_reference.as_os_str()];
         assert_output_alias_refused(&cram, &cram, &prefix, &cram_args);
+
+        for suffix in ["bam", "cram"] {
+            let direct = dir.join(format!("reference-direct.{suffix}"));
+            std::fs::copy(&prefix, &direct).unwrap();
+            assert_reference_alias_refused(&direct, &direct, &prefix, &template);
+
+            let reference = dir.join(format!("reference-linked-{suffix}.fa"));
+            let hard = dir.join(format!("reference-hard.{suffix}"));
+            std::fs::copy(&prefix, &reference).unwrap();
+            std::fs::hard_link(&reference, &hard).unwrap();
+            assert_reference_alias_refused(&hard, &reference, &prefix, &template);
+
+            #[cfg(unix)]
+            {
+                let link = dir.join(format!("reference-symlink.{suffix}"));
+                std::os::unix::fs::symlink(&reference, &link).unwrap();
+                assert_reference_alias_refused(&link, &reference, &prefix, &template);
+            }
+        }
     }
 
     #[cfg(all(feature = "hts-output", unix))]

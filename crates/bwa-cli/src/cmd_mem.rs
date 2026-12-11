@@ -2251,6 +2251,8 @@ fn extra_header_lines(args: &MemArgs) -> anyhow::Result<Vec<String>> {
     Ok(hdr_parts)
 }
 
+const HTS_INDEX_DELIMITER: &str = "##idx##";
+
 /// The local path HTSlib will open after applying its filename syntax.
 fn hts_local_path(path: &Path) -> PathBuf {
     #[cfg(unix)]
@@ -2259,8 +2261,8 @@ fn hts_local_path(path: &Path) -> PathBuf {
 
         let mut bytes = path.as_os_str().as_bytes();
         if let Some(at) = bytes
-            .windows(b"##idx##".len())
-            .position(|window| window == b"##idx##")
+            .windows(HTS_INDEX_DELIMITER.len())
+            .position(|window| window == HTS_INDEX_DELIMITER.as_bytes())
         {
             bytes = &bytes[..at];
         }
@@ -2278,7 +2280,7 @@ fn hts_local_path(path: &Path) -> PathBuf {
     #[cfg(not(unix))]
     {
         let mut text = path.to_string_lossy().into_owned();
-        if let Some(at) = text.find("##idx##") {
+        if let Some(at) = text.find(HTS_INDEX_DELIMITER) {
             text.truncate(at);
         }
         if let Some(rest) = text.strip_prefix("file://localhost") {
@@ -2553,6 +2555,64 @@ fn reject_output_read_alias(args: &MemArgs) -> anyhow::Result<()> {
             );
         }
     }
+
+    Ok(())
+}
+
+/// Refuse BAM/CRAM output that aliases the explicit reference before htslib can truncate it.
+fn reject_output_reference_alias(args: &MemArgs) -> anyhow::Result<()> {
+    let (Some(output), Some(reference)) = (args.output.as_deref(), args.reference.as_deref())
+    else {
+        return Ok(());
+    };
+    let cram = extension_is(output, "cram");
+    if !cram && !extension_is(output, "bam") {
+        return Ok(());
+    }
+
+    let effective_output = local_output_path(output);
+    // HTSlib can select the binary writer by suffix and then open `-` as stdout.
+    if effective_output.as_os_str() == "-" {
+        return Ok(());
+    }
+    let output_meta = match std::fs::metadata(&effective_output) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => anyhow::bail!(
+            "-o {}: cannot inspect the existing output: {e}",
+            output.display()
+        ),
+    };
+    let raw = reference.as_os_str().as_encoded_bytes();
+    let delimited = cram
+        && raw
+            .windows(HTS_INDEX_DELIMITER.len())
+            .any(|window| window == HTS_INDEX_DELIMITER.as_bytes());
+    let file_uri = cram && (raw.starts_with(b"file:///") || raw.starts_with(b"file://localhost/"));
+    let local_reference = (delimited || file_uri).then(|| hts_local_path(reference));
+    let named_path = local_reference.as_deref().unwrap_or(reference);
+    // HTSlib splits FASTA##idx##FAI first. Only a standalone .fai is shorthand for its FASTA.
+    // Keep checking the named .fai as well, as the original guard did.
+    let fasta = (cram
+        && !delimited
+        && raw.ends_with(b".fai")
+        && named_path.extension().is_some_and(|ext| ext == "fai"))
+    .then(|| named_path.with_extension(""));
+    for path in std::iter::once(named_path).chain(fasta.as_deref()) {
+        let reference_meta = match std::fs::metadata(path) {
+            Ok(meta) => meta,
+            // Preserve the existing writer error and its timing for a missing CRAM reference.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => anyhow::bail!("cannot inspect --reference {}: {e}", reference.display()),
+        };
+        if same_file(&effective_output, &output_meta, path, &reference_meta)? {
+            anyhow::bail!(
+                "-o {}: output is the same file as --reference {}",
+                output.display(),
+                reference.display()
+            );
+        }
+    }
     Ok(())
 }
 
@@ -2750,6 +2810,7 @@ fn run_inner(
     };
     Output::validate_options(args.output.as_deref(), args.reference.as_deref())?;
     reject_output_read_alias(&args)?;
+    reject_output_reference_alias(&args)?;
 
     // ================= Prepare the reader for CLI overlap =================
     //

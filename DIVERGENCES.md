@@ -139,6 +139,14 @@ Suivi de la traine de parite. Chaque entree : champ concerne, cause, statut, pla
   apres avoir retire les formes HTSlib `##idx##` et `file://`. Mesure (bwa-mem2 2.2.1) :
   `mem -o reads.fq tiny.fa reads.fq` sort en 0 et `reads.fq` ne contient plus que du SAM.
 
+- **Sortie BAM/CRAM vers le FASTA de `--reference` : refus avant ouverture. ACCEPTE
+  (2026-12-11).** MEM4 refuse une sortie locale qui designe le meme fichier que la reference,
+  y compris par lien dur ou symbolique. Pour le CRAM, la comparaison vise aussi le FASTA
+  indique par `file:///`, `file://localhost/`, un `.fai` ou `FASTA##idx##FAI`. Une sortie
+  distincte reste autorisee. Mesure : bwa-mem2 v2.3 ne propose pas `--reference` ni cette sortie
+  BAM/CRAM. Avec son `mem -o` SAM, les trois cas (meme chemin, lien dur, lien symbolique) sortent
+  en 0 et remplacent le FASTA indexe par du SAM.
+
 - **`-o` ouvert apres le chargement de l'index : une sortie existante survit a un index invalide.
   ACCEPTE (2026-12-07, #151).** bwa-mem2 ouvre `-o` en lisant ses options, donc la tronque avant de
   verifier l'index. Nous chargeons et validons l'index et `.alt` d'abord, et refusons `-o` quand il
