@@ -19,13 +19,25 @@ Suivi de la traine de parite. Chaque entree : champ concerne, cause, statut, pla
   #802), hors bwa-mem2. ACCEPTE, opt-in.** Les hits sur un contig ALT sont projetes sur l'assemblage
   primaire via `<idxbase>.alt` avant le marquage primaire, pestat, le rescue et l'appariement (tag
   `XL:Z`) ; `primary` retire les hits ALT non projetes, les `@SQ` ALT, et ecrit `OA:Z` sur un read
-  rendu non aligne. Sans l'option, la sortie ne change pas. Avec elle, parite octet a octet avec
-  bwa-mem3 0.18 sur ses propres fixtures ALT (`scripts/alt_project_diff.sh` : 85 executions, off,
-  keep-alt, primary, SE et PE, avec et sans BED), en retirant `@PG`, `@HD` et les tags `HN:i`/`MQ:i`
-  que le fork ecrit par defaut. Non portes : `--alt-project-min-gap` (experimental, 0 par defaut
-  dans le fork), `BWAMEM3_ALT_PROJECT_PAIR_GAP` et `BWAMEM3_ALT_PROJECT_TRACE` (developpeur), la
-  sortie `--bam` du fork (filtre de la table des contigs), le `.hdr`/`.dict` d'index (non lu par
-  bwa-mem4). Les messages d'erreur reprennent le texte du fork, prefixe `Error:`.
+  rendu non aligne. Sans l'option, la sortie ne change pas. Avant le controle du score primaire
+  et le plafond de MAPQ,
+  les 85 executions de `scripts/alt_project_diff.sh` sur les fixtures ALT de bwa-mem3 0.18 donnaient
+  des sorties identiques (off, keep-alt, primary, SE et PE, avec et sans BED), en retirant `@PG`,
+  `@HD` et les tags `HN:i`/`MQ:i` que le fork ecrit par defaut. Non portes : `--alt-project-min-gap`
+  (experimental, 0 par defaut dans le fork), `BWAMEM3_ALT_PROJECT_PAIR_GAP` et
+  `BWAMEM3_ALT_PROJECT_TRACE` (developpeur), la sortie `--bam` du fork (filtre de la table des
+  contigs) et le `.hdr`/`.dict` d'index (non lu par bwa-mem4). Les messages d'erreur reprennent
+  le texte du fork, prefixe `Error:`.
+  Divergence : avant de retenir un hit projete, bwa-mem4 exige un score global strictement positif
+  sur l'intervalle de destination fixe, avec les penalites configurees. Il utilise le meme
+  realignement que pour produire le CIGAR.
+  bwa-mem3 fait confiance au placement `.alt` sans ce controle. Cette difference rejette le
+  placement synthetique sans support et peut aussi rejeter un vrai ALT tres divergent.
+  Divergence de MAPQ : si la projection remplace un alignement natif primaire exact, bwa-mem4
+  peut plafonner le MAPQ emis. Le MAPQ natif apparie peut servir de plafond si la paire propre,
+  selectionnee independamment, correspond sur les deux alignements. Le rescue natif est inclus
+  quand il est active. Sinon, le plafond peut venir d'un hit natif non masque en simple lecture.
+  Les tags `SA:Z` reprennent le MAPQ emis.
 
 - **Scoring non defaut (`-A 2`) : bwa-mem2 ne s'accorde pas avec lui-meme, et nous suivons son build
   arm64. FIGE (2026-08-18).** Sous un score de match non defaut, les builds x86_64 et arm64 de

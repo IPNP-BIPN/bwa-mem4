@@ -2895,6 +2895,41 @@ pub fn mem_reg2sam(
     oa: Option<&[u8]>,
     out: &mut Vec<u8>,
 ) {
+    mem_reg2sam_with_caps(
+        fm,
+        bns,
+        opt,
+        name,
+        seq,
+        qual,
+        comment,
+        a,
+        extra_flag,
+        m,
+        meth,
+        oa,
+        &[],
+        out,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mem_reg2sam_with_caps(
+    fm: &FmIndex,
+    bns: &BntSeq,
+    opt: &MemOpt,
+    name: &[u8],
+    seq: &[u8],
+    qual: Option<&[u8]>,
+    comment: Option<&[u8]>,
+    a: &[MemAlnReg],
+    extra_flag: u32,
+    m: Option<&MemAln>,
+    meth: Option<&MethEmit>,
+    oa: Option<&[u8]>,
+    caps: &[crate::alt_lift::ReplacementMapq],
+    out: &mut Vec<u8>,
+) {
     // `-Y` and `-V`, read once here and threaded into every `mem_aln2sam` call below.
     let softclip = opt.flag & bwa_core::opt::flags::SOFTCLIP != 0;
     let ref_hdr = opt.flag & bwa_core::opt::flags::REF_HDR != 0;
@@ -2958,6 +2993,7 @@ pub fn mem_reg2sam(
         }
         // The printable form of region `p`: CIGAR, POS, MAPQ, NM and MD, all derived here.
         let mut aln = reg2aln(fm, bns, opt, seq.len() as i32, seq, p);
+        aln.mapq = crate::alt_lift::cap_replacement_mapq(caps, p, &aln, aln.mapq);
         aln.xa = xa.get(k);
         aln.hn = hn[k];
         aln.flag |= extra_flag;
@@ -3090,6 +3126,272 @@ pub fn mem_sam_pe<W: Write>(
     oa: [Option<&[u8]>; 2],
     w: &mut W,
 ) -> io::Result<()> {
+    mem_sam_pe_with_caps(
+        fm,
+        bns,
+        opt,
+        pes,
+        id,
+        names,
+        seqs,
+        quals,
+        comments,
+        a0,
+        a1,
+        rescue_done,
+        oa,
+        [&[], &[]],
+        None,
+        w,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scalar_rescue_pair(
+    fm: &FmIndex,
+    bns: &BntSeq,
+    opt: &MemOpt,
+    pes: &[PeStat; 4],
+    seqs: &[&[u8]; 2],
+    a0: &mut Vec<MemAlnReg>,
+    a1: &mut Vec<MemAlnReg>,
+) {
+    // `-U`: any region within this of the best is a plausible anchor. `-m`: anchor cap.
+    let pen = opt.pen_unpaired;
+    let anchor_cap = opt.max_matesw.max(0) as usize;
+    // Each side is snapshotted on its own: bwa gates only on MEM_F_NO_RESCUE, never on both
+    // reads having regions. A read with no regions contributes no anchors, yet is still the
+    // *rescue target* of the other read's anchors -- which is exactly how an unmapped mate gets
+    // rescued. Requiring both sides non-empty leaves it unmapped.
+    let near_best = |regs: &[MemAlnReg]| -> Vec<MemAlnReg> {
+        let Some(best) = regs.first().map(|r| r.score) else {
+            return Vec::new();
+        };
+        regs.iter()
+            .filter(|r| r.score >= best - pen)
+            .cloned()
+            .collect()
+    };
+    // `b0`/`b1`: each end's anchors (bwa's `b[0]`/`b[1]`), snapshotted BEFORE any rescue so a
+    // region added by rescue can never itself become an anchor.
+    let b0 = near_best(a0);
+    let b1 = near_best(a1);
+    for anchor in b0.iter().take(anchor_cap) {
+        mem_matesw(fm, bns, opt, pes, anchor, seqs[1], a1, read_ot(opt, 1));
+    }
+    for anchor in b1.iter().take(anchor_cap) {
+        mem_matesw(fm, bns, opt, pes, anchor, seqs[0], a0, read_ot(opt, 0));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_pair(
+    bns: &BntSeq,
+    opt: &MemOpt,
+    pes: &[PeStat; 4],
+    a0: &mut [MemAlnReg],
+    a1: &mut [MemAlnReg],
+    [n_pri0, n_pri1]: [usize; 2],
+    id: u64,
+) -> Option<([usize; 2], [i32; 2], bool)> {
+    if n_pri0 == 0 || n_pri1 == 0 || opt.flag & bwa_core::opt::flags::NOPAIRING != 0 {
+        return None;
+    }
+    let pr =
+        mem_pair(bns, opt, pes, &[&a0[..n_pri0], &a1[..n_pri1]], id).filter(|p| p.score > 0)?;
+    let multi =
+        |a: &[MemAlnReg], n: usize| (1..n).any(|j| a[j].secondary < 0 && a[j].score >= opt.t);
+    if multi(a0, n_pri0) || multi(a1, n_pri1) {
+        return None;
+    }
+    // The score the pair would get if the two ends were reported independently: both
+    // best scores, minus the `-U` unpaired penalty. This is the bar the proper pair has
+    // to clear, both for MAPQ (as a floor on the sub-optimal) and, further down, for
+    // deciding whether to use the paired placement at all.
+    // In i64, so a huge `-U`/`-A` cannot wrap an inferior pair into a proper one.
+    let score_un = i64::from(a0[0].score) + i64::from(a1[0].score) - i64::from(opt.pen_unpaired);
+    // `subo`: the score the paired MAPQ is measured against, the better of the runner-up
+    // pair and the unpaired alternative. `q_pe`: the pair-level MAPQ, still unclamped
+    // and undamped at this point, shared by both ends.
+    let subo = i64::from(pr.sub).max(score_un);
+    let mut qdiff = i64::from(pr.score) - subo;
+    // `--meth`: each end's second-best primary also caps the pair's margin, so a
+    // repeat on either end deflates the pair MAPQ (fg-labs/bwa-mem3 0.16).
+    if opt.meth.is_some() {
+        let second = |a: &[MemAlnReg], n_pri: usize| if n_pri > 1 { a[1].score } else { 0 };
+        let cap = i64::from(pr.score) + 4 * i64::from(opt.a)
+            - (i64::from(second(a0, n_pri0)) + i64::from(second(a1, n_pri1)));
+        qdiff = qdiff.min(cap).max(0);
+    }
+    let mut q_pe = raw_mapq(qdiff, opt.a);
+    // Crowded runner-up field discounts the MAPQ, by `10*log10(n_sub+1)` phred units
+    // (see [`DECIBANS_PER_NAT`]).
+    if pr.n_sub > 0 {
+        q_pe -= (DECIBANS_PER_NAT * crate::primary::ln_int(pr.n_sub + 1) + 0.499) as i32;
+    }
+    // Clamp BEFORE the repeat scaling, not after: bwa's order, and the two differ.
+    q_pe = q_pe.clamp(0, MAX_MAPQ);
+    // Damp by repetitiveness: `frac_rep` is each end's fraction of repetitive seeds, so
+    // a fully repetitive pair (both at 1.0) is scaled by 0. f64 is required because the
+    // C promotes the two `float` `frac_rep`s to `double` for this expression, but the
+    // ADDITION `a0.frac_rep + a1.frac_rep` happens in f32 first (both operands are
+    // `float`), which is why the sum is computed inside the `f64::from` here.
+    q_pe =
+        (f64::from(q_pe) * (1.0 - 0.5 * f64::from(a0[0].frac_rep + a1[0].frac_rep)) + 0.499) as i32;
+
+    // `extra_flag`: shadows the outer 0x1 so 0x2 can be added on the proper-pair branch
+    // only. `z[i]`: the index in end `i`'s vector of the region actually emitted, which
+    // the `else` branch resets to that end's own best. `q_se[i]`: end `i`'s final MAPQ,
+    // starting as its single-end value and ending as the blended, capped one.
+    let mut proper = false;
+    let mut z = pr.z;
+    let mut q_se = [0i32; 2];
+    // The decision: is the paired placement actually better than reporting both ends
+    // independently? If yes, keep `pr.z` and flag 0x2 (proper pair). If no, fall back
+    // to each end's own best hit (`z = [0, 0]`) and DO NOT set 0x2, while still writing
+    // the two records through the paired emitter.
+    if i64::from(pr.score) > score_un {
+        // The C keeps pointers `c[0]`/`c[1]` into the two vectors and reads
+        // `c[i]->score` / `c[i]->csub` after the loop below; we copy the two values up
+        // front instead, purely to satisfy the borrow checker. Equivalent because that
+        // loop only writes `sub` and `secondary`, never `score` or `csub`.
+        let chosen_score = [a0[z[0]].score, a1[z[1]].score];
+        let chosen_csub = [
+            crate::lazy_csub::get(a0[z[0]].csub),
+            crate::lazy_csub::get(a1[z[1]].csub),
+        ];
+        for i in 0..2 {
+            let a = if i == 0 { &mut *a0 } else { &mut *a1 };
+            let zi = z[i];
+            // The paired region may have been marked secondary to some other hit. Since
+            // pairing has now promoted it, adopt that hit's score as its sub-optimal
+            // and set `secondary = -2`: a distinct sentinel from -1 meaning "primary,
+            // but only because pairing said so". `mem_approx_mapq_se` reads `sub`, so
+            // this must happen before the call.
+            if a[zi].secondary >= 0 {
+                a[zi].sub = a[a[zi].secondary as usize].score;
+                a[zi].secondary = -2;
+            }
+            q_se[i] = mem_approx_mapq_se(opt, &a[zi]) as i32;
+        }
+        // Blend the single-end and paired MAPQs. Reading the C's nested ternary
+        // (`q_se > q_pe? q_se : q_pe < q_se + 40? q_pe : q_se + 40`) as a whole: take
+        // the larger of the two, but never let the pairing evidence add more than 40
+        // phred units on top of what the single-end alignment alone justified. So a
+        // read that is genuinely ambiguous on its own cannot be rescued to MAPQ 60 by
+        // its mate.
+        for i in 0..2 {
+            q_se[i] = if q_se[i] > q_pe {
+                q_se[i]
+            } else if q_pe < q_se[i] + MAX_PAIRING_MAPQ_BOOST {
+                q_pe
+            } else {
+                q_se[i] + MAX_PAIRING_MAPQ_BOOST
+            };
+            // Tandem-repeat cap: `csub` is the second-best score found by the SAME
+            // local alignment (ksw's KSW_XSUBO), so a small `score - csub` means the
+            // locus itself is internally repetitive and the placement within it is
+            // arbitrary, however good the pairing looks.
+            let mapq_cap = raw_mapq(
+                i64::from(chosen_score[i]) - i64::from(chosen_csub[i]),
+                opt.a,
+            );
+            q_se[i] = q_se[i].min(mapq_cap);
+        }
+        // 0x2, proper pair. Only set on this branch.
+        proper = true;
+    } else {
+        z = [0, 0];
+        q_se[0] = mem_approx_mapq_se(opt, &a0[0]) as i32;
+        q_se[1] = mem_approx_mapq_se(opt, &a1[0]) as i32;
+    }
+    Some((z, q_se, proper))
+}
+
+/// Independently selected native pair and its final per-end MAPQs.
+pub struct NativePairMapq {
+    regions: [MemAlnReg; 2],
+    alns: [MemAln; 2],
+}
+
+impl NativePairMapq {
+    fn matching(&self, regions: [&MemAlnReg; 2], alns: [&MemAln; 2]) -> Option<[u32; 2]> {
+        (0..2)
+            .all(|i| {
+                crate::alt_lift::same_span(&self.regions[i], regions[i])
+                    && self.alns[i].pos == alns[i].pos
+                    && self.alns[i].cigar == alns[i].cigar
+            })
+            .then(|| [self.alns[0].mapq, self.alns[1].mapq])
+    }
+}
+
+/// Evaluate only originally discovered candidate lists, using the unprojected batch statistics.
+/// Eager rescue keeps the counterfactual independent of projected emission's pending csub IDs.
+#[allow(clippy::too_many_arguments)]
+pub fn native_pair_mapq(
+    fm: &FmIndex,
+    bns: &BntSeq,
+    opt: &MemOpt,
+    pes: &[PeStat; 4],
+    id: u64,
+    seqs: [&[u8]; 2],
+    [mut a0, mut a1]: [Vec<MemAlnReg>; 2],
+    rescue: bool,
+    scalar: bool,
+) -> Option<NativePairMapq> {
+    if rescue {
+        if scalar {
+            scalar_rescue_pair(fm, bns, opt, pes, &seqs, &mut a0, &mut a1);
+        } else {
+            let pair = PairRescueData {
+                seq0: seqs[0],
+                seq1: seqs[1],
+                a0: &mut a0,
+                a1: &mut a1,
+            };
+            batch_mate_rescue(fm, bns, opt, pes, &mut [pair], None);
+        }
+    }
+    let n0 = mem_mark_primary_se(opt, &mut a0, id << 1) as usize;
+    let n1 = mem_mark_primary_se(opt, &mut a1, (id << 1) | 1) as usize;
+    if opt.flag & bwa_core::opt::flags::PRIMARY5 != 0 {
+        crate::primary::mem_reorder_primary5(opt.t, &mut a0);
+        crate::primary::mem_reorder_primary5(opt.t, &mut a1);
+    }
+    let (z, q, proper) = select_pair(bns, opt, pes, &mut a0, &mut a1, [n0, n1], id)?;
+    if !proper {
+        return None;
+    }
+    let regions = [a0[z[0]].clone(), a1[z[1]].clone()];
+    let alns = [0, 1].map(|i| {
+        let mut a = reg2aln(fm, bns, opt, seqs[i].len() as i32, seqs[i], &regions[i]);
+        a.mapq = q[i].max(0) as u32;
+        a
+    });
+    Some(NativePairMapq { regions, alns })
+}
+
+/// Emit a pair with bounds from the independently aligned primary regions before projection.
+#[allow(clippy::too_many_arguments)]
+pub fn mem_sam_pe_with_caps<W: Write>(
+    fm: &FmIndex,
+    bns: &BntSeq,
+    opt: &MemOpt,
+    pes: &[PeStat; 4],
+    id: u64,
+    names: &[&[u8]; 2],
+    seqs: &[&[u8]; 2],
+    quals: &[Option<&[u8]>; 2],
+    comments: &[Option<&[u8]>; 2],
+    a0: &mut Vec<MemAlnReg>,
+    a1: &mut Vec<MemAlnReg>,
+    rescue_done: bool,
+    oa: [Option<&[u8]>; 2],
+    caps: [&[crate::alt_lift::ReplacementMapq]; 2],
+    native: Option<&NativePairMapq>,
+    w: &mut W,
+) -> io::Result<()> {
     let id = crate::primary::tie_break_id(opt, names[0], id);
     // Mate rescue (mem_matesw), before primary marking. Snapshot each read's near-best regions as
     // anchors, then SW-rescue the other read's mate in any missing insert-consistent orientation.
@@ -3110,32 +3412,7 @@ pub fn mem_sam_pe<W: Write>(
         })
     });
     if !rescue_done {
-        // `-U`: any region within this of the best is a plausible anchor. `-m`: anchor cap.
-        let pen = opt.pen_unpaired;
-        let anchor_cap = opt.max_matesw.max(0) as usize;
-        // Each side is snapshotted on its own: bwa gates only on MEM_F_NO_RESCUE, never on both
-        // reads having regions. A read with no regions contributes no anchors, yet is still the
-        // *rescue target* of the other read's anchors -- which is exactly how an unmapped mate gets
-        // rescued. Requiring both sides non-empty leaves it unmapped.
-        let near_best = |regs: &[MemAlnReg]| -> Vec<MemAlnReg> {
-            let Some(best) = regs.first().map(|r| r.score) else {
-                return Vec::new();
-            };
-            regs.iter()
-                .filter(|r| r.score >= best - pen)
-                .cloned()
-                .collect()
-        };
-        // `b0`/`b1`: each end's anchors (bwa's `b[0]`/`b[1]`), snapshotted BEFORE any rescue so a
-        // region added by rescue can never itself become an anchor.
-        let b0 = near_best(a0);
-        let b1 = near_best(a1);
-        for anchor in b0.iter().take(anchor_cap) {
-            mem_matesw(fm, bns, opt, pes, anchor, seqs[1], a1, read_ot(opt, 1));
-        }
-        for anchor in b1.iter().take(anchor_cap) {
-            mem_matesw(fm, bns, opt, pes, anchor, seqs[0], a0, read_ot(opt, 0));
-        }
+        scalar_rescue_pair(fm, bns, opt, pes, seqs, a0, a1);
     }
 
     // ---- stage 2: primary marking ----
@@ -3163,352 +3440,227 @@ pub fn mem_sam_pe<W: Write>(
     // `-P` (MEM_F_NOPAIRING) skips the whole block, exactly as bwa's
     // `if (!(opt->flag & MEM_F_NOPAIRING))` does, so both ends fall through to the no-pairing
     // emitter below. Mate rescue is unaffected: only `-S` suppresses that.
-    if n_pri0 > 0 && n_pri1 > 0 && opt.flag & bwa_core::opt::flags::NOPAIRING == 0 {
-        // `pr`: the best proper pair and its MAPQ inputs, or `None` if no candidate pair existed.
-        // Computed in an inner scope so the two shared borrows of `a0`/`a1` end before the mutable
-        // reborrows below.
-        let pr = {
-            let a: [&[MemAlnReg]; 2] = [&a0[..n_pri0], &a1[..n_pri1]];
-            mem_pair(bns, opt, pes, &a, id)
-        };
-        // `.filter(score > 0)` is bwa's `(o = mem_pair(...)) > 0`, and it is not a nicety. A pair
-        // whose best score is exactly ZERO is not a proper pair to the C, which falls straight
-        // through to `no_pairing` -- where the insert window, not the pair score, decides the 0x2
-        // bit. Testing only for `Some` took the paired branch instead, and that branch never
-        // evaluates the `no_pairing` window test, so the pair lost its proper-pair bit.
-        //
-        // Zero is reachable, and reachable on ordinary data: the insert-size term is
-        // `0.721 * ln(2 * erfc(|z| / sqrt(2))) * a`, and with a standard deviation of ZERO the
-        // z-score is `0/0` for an insert exactly at the mean. That is NaN, `NaN as i64` is 0 here
-        // and `(int)NaN` is 0 in the C on this machine, so both floor the pair at 0 -- and then only
-        // the C drew the right conclusion from it. `-I 400,0` reproduces it on any read set, and so
-        // does a library with a fixed insert size, where the inferred distribution has no spread at
-        // all: 600 of 600 records differed on a simulated fixed-insert set before this.
-        if let Some(pr) = pr.filter(|p| p.score > 0) {
-            // Multiple sufficiently-good primary hits on either end -> fall back. bwa's rationale
-            // (its own TODO) is that a split alignment would be mangled by forcing a single paired
-            // record, so it prefers the per-end emitter. The scan starts at j = 1 because a[0] is
-            // the best hit by construction and is not its own competitor.
-            let is_multi = |a: &[MemAlnReg], n_pri: usize| -> bool {
-                (1..n_pri).any(|j| a[j].secondary < 0 && a[j].score >= opt.t)
-            };
-            if !is_multi(a0, n_pri0) && !is_multi(a1, n_pri1) {
-                // The score the pair would get if the two ends were reported independently: both
-                // best scores, minus the `-U` unpaired penalty. This is the bar the proper pair has
-                // to clear, both for MAPQ (as a floor on the sub-optimal) and, further down, for
-                // deciding whether to use the paired placement at all.
-                // In i64, so a huge `-U`/`-A` cannot wrap an inferior pair into a proper one.
-                let score_un =
-                    i64::from(a0[0].score) + i64::from(a1[0].score) - i64::from(opt.pen_unpaired);
-                // `subo`: the score the paired MAPQ is measured against, the better of the runner-up
-                // pair and the unpaired alternative. `q_pe`: the pair-level MAPQ, still unclamped
-                // and undamped at this point, shared by both ends.
-                let subo = i64::from(pr.sub).max(score_un);
-                let mut qdiff = i64::from(pr.score) - subo;
-                // `--meth`: each end's second-best primary also caps the pair's margin, so a
-                // repeat on either end deflates the pair MAPQ (fg-labs/bwa-mem3 0.16).
-                if opt.meth.is_some() {
-                    let second =
-                        |a: &[MemAlnReg], n_pri: usize| if n_pri > 1 { a[1].score } else { 0 };
-                    let cap = i64::from(pr.score) + 4 * i64::from(opt.a)
-                        - (i64::from(second(a0, n_pri0)) + i64::from(second(a1, n_pri1)));
-                    qdiff = qdiff.min(cap).max(0);
-                }
-                let mut q_pe = raw_mapq(qdiff, opt.a);
-                // Crowded runner-up field discounts the MAPQ, by `10*log10(n_sub+1)` phred units
-                // (see [`DECIBANS_PER_NAT`]).
-                if pr.n_sub > 0 {
-                    q_pe -=
-                        (DECIBANS_PER_NAT * crate::primary::ln_int(pr.n_sub + 1) + 0.499) as i32;
-                }
-                // Clamp BEFORE the repeat scaling, not after: bwa's order, and the two differ.
-                q_pe = q_pe.clamp(0, MAX_MAPQ);
-                // Damp by repetitiveness: `frac_rep` is each end's fraction of repetitive seeds, so
-                // a fully repetitive pair (both at 1.0) is scaled by 0. f64 is required because the
-                // C promotes the two `float` `frac_rep`s to `double` for this expression, but the
-                // ADDITION `a0.frac_rep + a1.frac_rep` happens in f32 first (both operands are
-                // `float`), which is why the sum is computed inside the `f64::from` here.
-                q_pe = (f64::from(q_pe) * (1.0 - 0.5 * f64::from(a0[0].frac_rep + a1[0].frac_rep))
-                    + 0.499) as i32;
-
-                // `extra_flag`: shadows the outer 0x1 so 0x2 can be added on the proper-pair branch
-                // only. `z[i]`: the index in end `i`'s vector of the region actually emitted, which
-                // the `else` branch resets to that end's own best. `q_se[i]`: end `i`'s final MAPQ,
-                // starting as its single-end value and ending as the blended, capped one.
-                let mut extra_flag = extra_flag;
-                let mut z = pr.z;
-                let mut q_se = [0i32; 2];
-                // The decision: is the paired placement actually better than reporting both ends
-                // independently? If yes, keep `pr.z` and flag 0x2 (proper pair). If no, fall back
-                // to each end's own best hit (`z = [0, 0]`) and DO NOT set 0x2, while still writing
-                // the two records through the paired emitter.
-                if i64::from(pr.score) > score_un {
-                    // The C keeps pointers `c[0]`/`c[1]` into the two vectors and reads
-                    // `c[i]->score` / `c[i]->csub` after the loop below; we copy the two values up
-                    // front instead, purely to satisfy the borrow checker. Equivalent because that
-                    // loop only writes `sub` and `secondary`, never `score` or `csub`.
-                    let chosen_score = [a0[z[0]].score, a1[z[1]].score];
-                    let chosen_csub = [
-                        crate::lazy_csub::get(a0[z[0]].csub),
-                        crate::lazy_csub::get(a1[z[1]].csub),
-                    ];
-                    for i in 0..2 {
-                        let a = if i == 0 { &mut *a0 } else { &mut *a1 };
-                        let zi = z[i];
-                        // The paired region may have been marked secondary to some other hit. Since
-                        // pairing has now promoted it, adopt that hit's score as its sub-optimal
-                        // and set `secondary = -2`: a distinct sentinel from -1 meaning "primary,
-                        // but only because pairing said so". `mem_approx_mapq_se` reads `sub`, so
-                        // this must happen before the call.
-                        if a[zi].secondary >= 0 {
-                            a[zi].sub = a[a[zi].secondary as usize].score;
-                            a[zi].secondary = -2;
-                        }
-                        q_se[i] = mem_approx_mapq_se(opt, &a[zi]) as i32;
-                    }
-                    // Blend the single-end and paired MAPQs. Reading the C's nested ternary
-                    // (`q_se > q_pe? q_se : q_pe < q_se + 40? q_pe : q_se + 40`) as a whole: take
-                    // the larger of the two, but never let the pairing evidence add more than 40
-                    // phred units on top of what the single-end alignment alone justified. So a
-                    // read that is genuinely ambiguous on its own cannot be rescued to MAPQ 60 by
-                    // its mate.
-                    for i in 0..2 {
-                        q_se[i] = if q_se[i] > q_pe {
-                            q_se[i]
-                        } else if q_pe < q_se[i] + MAX_PAIRING_MAPQ_BOOST {
-                            q_pe
-                        } else {
-                            q_se[i] + MAX_PAIRING_MAPQ_BOOST
-                        };
-                        // Tandem-repeat cap: `csub` is the second-best score found by the SAME
-                        // local alignment (ksw's KSW_XSUBO), so a small `score - csub` means the
-                        // locus itself is internally repetitive and the placement within it is
-                        // arbitrary, however good the pairing looks.
-                        let mapq_cap = raw_mapq(
-                            i64::from(chosen_score[i]) - i64::from(chosen_csub[i]),
-                            opt.a,
-                        );
-                        q_se[i] = q_se[i].min(mapq_cap);
-                    }
-                    // 0x2, proper pair. Only set on this branch.
-                    extra_flag |= 2;
-                } else {
-                    z = [0, 0];
-                    q_se[0] = mem_approx_mapq_se(opt, &a0[0]) as i32;
-                    q_se[1] = mem_approx_mapq_se(opt, &a1[0]) as i32;
-                }
-
-                // Primary/secondary swap on `secondary_all` so `mem_gen_alt` attributes the
-                // paired region z[i]'s siblings to it as XA hits (mem_sam_pe lines 474-483).
-                // Both ends' primary-region counts, indexable by `i` inside the loop below.
-                let n_pri = [n_pri0, n_pri1];
-                for i in 0..2 {
-                    let a = if i == 0 { &mut *a0 } else { &mut *a1 };
-                    let zi = z[i] as i32;
-                    // `secondary_all` is a second, ALT-blind shadowing relation, used only to build
-                    // XA:Z. Before pairing, `z[i]` may be shadowed by some region `k`; now that
-                    // pairing has chosen `z[i]`, the relation is INVERTED so `z[i]` becomes the
-                    // head of that shadow group and `k` (plus everything that pointed at `k`)
-                    // points at `z[i]` instead. Without this, `mem_gen_alt` would attribute the
-                    // group's XA hits to `k`, whose record is never emitted, and the paired record
-                    // would come out with no XA:Z at all.
-                    //
-                    // The C's loop is `if (a[j].secondary_all == k || j == k) a[j].secondary_all =
-                    // z[i]`, which we split into the sweep plus the explicit `a[k]` assignment.
-                    // The `a[z[i]].secondary_all = -1` last: `z[i]` itself matched `== k`'s group
-                    // in the sweep, so it must be reset to "not shadowed" afterwards.
-                    // `k`: the region currently heading `z[i]`'s XA shadow group, or < 0 if `z[i]`
-                    // is not shadowed (in which case nothing is inverted).
-                    let k = a[z[i]].secondary_all;
-                    if k >= 0 && (k as usize) < n_pri[i] {
-                        for r in a.iter_mut() {
-                            if r.secondary_all == k {
-                                r.secondary_all = zi;
-                            }
-                        }
-                        a[k as usize].secondary_all = zi;
-                        a[z[i]].secondary_all = -1;
+    if let Some((z, q_se, proper)) = select_pair(bns, opt, pes, a0, a1, [n_pri0, n_pri1], id) {
+        let extra_flag = extra_flag | if proper { 2 } else { 0 };
+        // Primary/secondary swap on `secondary_all` so `mem_gen_alt` attributes the
+        // paired region z[i]'s siblings to it as XA hits (mem_sam_pe lines 474-483).
+        // Both ends' primary-region counts, indexable by `i` inside the loop below.
+        let n_pri = [n_pri0, n_pri1];
+        for i in 0..2 {
+            let a = if i == 0 { &mut *a0 } else { &mut *a1 };
+            let zi = z[i] as i32;
+            // `secondary_all` is a second, ALT-blind shadowing relation, used only to build
+            // XA:Z. Before pairing, `z[i]` may be shadowed by some region `k`; now that
+            // pairing has chosen `z[i]`, the relation is INVERTED so `z[i]` becomes the
+            // head of that shadow group and `k` (plus everything that pointed at `k`)
+            // points at `z[i]` instead. Without this, `mem_gen_alt` would attribute the
+            // group's XA hits to `k`, whose record is never emitted, and the paired record
+            // would come out with no XA:Z at all.
+            //
+            // The C's loop is `if (a[j].secondary_all == k || j == k) a[j].secondary_all =
+            // z[i]`, which we split into the sweep plus the explicit `a[k]` assignment.
+            // The `a[z[i]].secondary_all = -1` last: `z[i]` itself matched `== k`'s group
+            // in the sweep, so it must be reset to "not shadowed" afterwards.
+            // `k`: the region currently heading `z[i]`'s XA shadow group, or < 0 if `z[i]`
+            // is not shadowed (in which case nothing is inverted).
+            let k = a[z[i]].secondary_all;
+            if k >= 0 && (k as usize) < n_pri[i] {
+                for r in a.iter_mut() {
+                    if r.secondary_all == k {
+                        r.secondary_all = zi;
                     }
                 }
-                // Per-region XA:Z strings for each end, index-parallel with `a0`/`a1`. Generated
-                // AFTER the inversion above, which is the whole reason the inversion exists: only
-                // then does `xa0[z[0]]` hold the shadow group's alternates.
-                //
-                // `-a` (MEM_F_ALL) suppresses XA ENTIRELY on this path: the C is
-                // `if (!(opt->flag & MEM_F_ALL)) XA[i] = mem_gen_alt(...); else XA[0] = XA[1] = 0;`
-                // (`bwamem_pair.cpp:484`). The two are alternatives, not complements: `-a` already
-                // emits every shadowed region as its own record, so listing those same placements
-                // again inside a tag would duplicate them. Generating XA here regardless was a real
-                // byte-parity bug, invisible because `-a` was only ever exercised single-end.
-                // `-Y` and `-V`, needed by every `mem_aln2sam` call in this branch.
-                let softclip = opt.flag & bwa_core::opt::flags::SOFTCLIP != 0;
-                let ref_hdr = opt.flag & bwa_core::opt::flags::REF_HDR != 0;
-                let all = opt.flag & bwa_core::opt::flags::ALL != 0;
-                let (mut xa0, mut xa1) = if all {
-                    (crate::alt::XaTags::default(), crate::alt::XaTags::default())
-                } else {
-                    (
-                        crate::emit_split::measure(
-                            &crate::emit_split::ALT_NS,
-                            &crate::emit_split::ALT_CALLS,
-                            || mem_gen_alt(fm, bns, &ropt[0], a0, seqs[0].len() as i32, seqs[0]),
-                        ),
-                        crate::emit_split::measure(
-                            &crate::emit_split::ALT_NS,
-                            &crate::emit_split::ALT_CALLS,
-                            || mem_gen_alt(fm, bns, &ropt[1], a1, seqs[1].len() as i32, seqs[1]),
-                        ),
-                    )
-                };
-
-                // One record per end WITHOUT ALT contigs (bwa's `n_aa[i]` stays 1), two when the end
-                // also has a reportable ALT hit: see the `n_pri < n` block after `h0`/`h1` below.
-                //
-                // 0x40 = first in pair, 0x80 = second (bwa writes `0x40 << i`).
-                //
-                // UNVERIFIED: the `.max(0)` on MAPQ has no counterpart in the C, which assigns
-                // straight into `mapq:8`, an UNSIGNED 8-bit bitfield (`bwamem.h:172`). A negative
-                // `q_se` would therefore print as 256 + q_se in bwa but as 0 here. `q_se` looks
-                // reachable-negative through the tandem-repeat cap above (`raw_mapq(score - csub)`
-                // is negative whenever `csub > score`); whether that combination actually occurs,
-                // and what bwa prints when it does, has not been checked against a real run.
-                // `h0`/`h1`: the single record emitted for read 1 and read 2. Each is also handed to
-                // the other's `mem_aln2sam` call as the mate.
-                // `--meth` only: HN:i per region, absent under `-a` like XA.
-                let hn = [&*a0, &*a1].map(|a| {
-                    if opt.meth.is_some() && !all {
-                        crate::alt::hit_counts(opt, a)
-                    } else {
-                        vec![-1; a.len()]
-                    }
-                });
-                let h0 = {
-                    let mut h =
-                        reg2aln(fm, bns, &ropt[0], seqs[0].len() as i32, seqs[0], &a0[z[0]]);
-                    h.mapq = q_se[0].max(0) as u32;
-                    h.flag |= 0x40 | extra_flag;
-                    // Moved, not cloned: `z[0] < n_pri0`, and `alt_extra` reads only `xa0[n_pri0]`.
-                    h.xa = xa0.take(z[0]);
-                    h.hn = hn[0][z[0]];
-                    h
-                };
-                let h1 = {
-                    let mut h =
-                        reg2aln(fm, bns, &ropt[1], seqs[1].len() as i32, seqs[1], &a1[z[1]]);
-                    h.mapq = q_se[1].max(0) as u32;
-                    h.flag |= 0x80 | extra_flag;
-                    // Moved, not cloned: `z[1] < n_pri1`, and `alt_extra` reads only `xa1[n_pri1]`.
-                    h.xa = xa1.take(z[1]);
-                    h.hn = hn[1][z[1]];
-                    h
-                };
-                // ---- The ALT hit, if this end has one worth reporting (`bwamem_pair.cpp:496`) --
-                // The paired record above is a primary-assembly hit. When the end ALSO hits an ALT
-                // contig, bwa emits that as a second, SUPPLEMENTARY record (0x800) so the ALT
-                // placement is not lost, while the pairing and the coordinate system stay anchored
-                // on the primary assembly.
-                //
-                // Only ONE candidate is ever considered: `a[n_pri]`, the first region after the
-                // primary-assembly prefix, i.e. the best-scoring ALT hit. It is dropped unless it
-                // clears `-T`, is unshadowed, and really is ALT. Nothing is emitted at all when the
-                // index has no ALT contigs, since then `n_pri == a.len()`.
-                let alt_extra = |i: usize,
-                                 a: &[MemAlnReg],
-                                 n_pri: usize,
-                                 xa: &crate::alt::XaTags,
-                                 seq: &[u8],
-                                 flag_bit: u32|
-                 -> Option<MemAln> {
-                    if n_pri >= a.len() {
-                        return None;
-                    }
-                    let p = &a[n_pri];
-                    if p.score < opt.t || p.secondary >= 0 || !p.is_alt {
-                        return None;
-                    }
-                    let mut g = reg2aln(fm, bns, &ropt[i], seq.len() as i32, seq, p);
-                    g.flag |= 0x800 | flag_bit | extra_flag;
-                    g.xa = xa.get(n_pri);
-                    g.hn = hn[i][n_pri];
-                    Some(g)
-                };
-                // bwa's `aa[i]`: every record emitted for this end, primary first. Its LENGTH is
-                // what makes the difference downstream, because `mem_aln2sam` uses it to decide
-                // whether an `SA:Z` is owed and how to clip.
-                let extra0 = alt_extra(0, a0, n_pri0, &xa0, seqs[0], 0x40);
-                let extra1 = alt_extra(1, a1, n_pri1, &xa1, seqs[1], 0x80);
-                // Backing storage for the TWO-record case only. On an index with no ALT contigs
-                // `alt_extra` returns `None` for every read, so `aa0`/`aa1` borrow `h0`/`h1` in
-                // place and nothing is allocated or copied. They used to be
-                // `vec![h0.clone()]`, which on the common path was one `Vec` plus a `MemAln` clone
-                // per end -- and a `MemAln` clone is its CIGAR `Vec`, its `md` String and its `xa`
-                // String, so up to eight allocations per pair to build two one-element lists that
-                // `mem_aln2sam` only ever reads.
-                let (both0, both1);
-                let aa0: &[MemAln] = match extra0 {
-                    None => std::slice::from_ref(&h0),
-                    Some(g) => {
-                        both0 = [h0.clone(), g];
-                        &both0
-                    }
-                };
-                let aa1: &[MemAln] = match extra1 {
-                    None => std::slice::from_ref(&h1),
-                    Some(g) => {
-                        both1 = [h1.clone(), g];
-                        &both1
-                    }
-                };
-
-                // The MATE handed to the other end's records is `h`, the paired primary record,
-                // never the ALT supplementary one (the C passes `&h[1]` and `&h[0]`).
-                // ONE buffer for both ends, taken from the per-thread scratch, so a pair costs no
-                // allocation here at all after the first one on this thread. It was two `Vec`s
-                // grown from empty per pair, each reallocating its way up to a few hundred bytes.
-                // Both ends still land in the buffer before anything is written, and now in a
-                // single `write_all` rather than two, so a pair's records cannot be split.
-                let mut buf = SCRATCH_SAM.with(|c| std::mem::take(&mut *c.borrow_mut()));
-                buf.clear();
-                for which in 0..aa0.len() {
-                    mem_aln2sam(
-                        bns,
-                        names[0],
-                        seqs[0],
-                        quals[0],
-                        comments[0],
-                        aa0,
-                        which,
-                        Some(&h1),
-                        softclip,
-                        ref_hdr,
-                        emit[0].as_ref(),
-                        &mut buf,
-                    );
-                }
-                for which in 0..aa1.len() {
-                    mem_aln2sam(
-                        bns,
-                        names[1],
-                        seqs[1],
-                        quals[1],
-                        comments[1],
-                        aa1,
-                        which,
-                        Some(&h0),
-                        softclip,
-                        ref_hdr,
-                        emit[1].as_ref(),
-                        &mut buf,
-                    );
-                }
-                if opt.meth.as_ref().is_some_and(|m| m.may_qcfail()) {
-                    crate::meth::propagate_qcfail(&mut buf);
-                }
-                let wrote = w.write_all(&buf);
-                SCRATCH_SAM.with(|c| *c.borrow_mut() = buf);
-                return wrote;
+                a[k as usize].secondary_all = zi;
+                a[z[i]].secondary_all = -1;
             }
         }
+        // Per-region XA:Z strings for each end, index-parallel with `a0`/`a1`. Generated
+        // AFTER the inversion above, which is the whole reason the inversion exists: only
+        // then does `xa0[z[0]]` hold the shadow group's alternates.
+        //
+        // `-a` (MEM_F_ALL) suppresses XA ENTIRELY on this path: the C is
+        // `if (!(opt->flag & MEM_F_ALL)) XA[i] = mem_gen_alt(...); else XA[0] = XA[1] = 0;`
+        // (`bwamem_pair.cpp:484`). The two are alternatives, not complements: `-a` already
+        // emits every shadowed region as its own record, so listing those same placements
+        // again inside a tag would duplicate them. Generating XA here regardless was a real
+        // byte-parity bug, invisible because `-a` was only ever exercised single-end.
+        // `-Y` and `-V`, needed by every `mem_aln2sam` call in this branch.
+        let softclip = opt.flag & bwa_core::opt::flags::SOFTCLIP != 0;
+        let ref_hdr = opt.flag & bwa_core::opt::flags::REF_HDR != 0;
+        let all = opt.flag & bwa_core::opt::flags::ALL != 0;
+        let (mut xa0, mut xa1) = if all {
+            (crate::alt::XaTags::default(), crate::alt::XaTags::default())
+        } else {
+            (
+                crate::emit_split::measure(
+                    &crate::emit_split::ALT_NS,
+                    &crate::emit_split::ALT_CALLS,
+                    || mem_gen_alt(fm, bns, &ropt[0], a0, seqs[0].len() as i32, seqs[0]),
+                ),
+                crate::emit_split::measure(
+                    &crate::emit_split::ALT_NS,
+                    &crate::emit_split::ALT_CALLS,
+                    || mem_gen_alt(fm, bns, &ropt[1], a1, seqs[1].len() as i32, seqs[1]),
+                ),
+            )
+        };
+
+        // One record per end WITHOUT ALT contigs (bwa's `n_aa[i]` stays 1), two when the end
+        // also has a reportable ALT hit: see the `n_pri < n` block after `h0`/`h1` below.
+        //
+        // 0x40 = first in pair, 0x80 = second (bwa writes `0x40 << i`).
+        //
+        // UNVERIFIED: the `.max(0)` on MAPQ has no counterpart in the C, which assigns
+        // straight into `mapq:8`, an UNSIGNED 8-bit bitfield (`bwamem.h:172`). A negative
+        // `q_se` would therefore print as 256 + q_se in bwa but as 0 here. `q_se` looks
+        // reachable-negative through the tandem-repeat cap above (`raw_mapq(score - csub)`
+        // is negative whenever `csub > score`); whether that combination actually occurs,
+        // and what bwa prints when it does, has not been checked against a real run.
+        // `h0`/`h1`: the single record emitted for read 1 and read 2. Each is also handed to
+        // the other's `mem_aln2sam` call as the mate.
+        // `--meth` only: HN:i per region, absent under `-a` like XA.
+        let hn = [&*a0, &*a1].map(|a| {
+            if opt.meth.is_some() && !all {
+                crate::alt::hit_counts(opt, a)
+            } else {
+                vec![-1; a.len()]
+            }
+        });
+        let mut h0 = {
+            let mut h = reg2aln(fm, bns, &ropt[0], seqs[0].len() as i32, seqs[0], &a0[z[0]]);
+            h.mapq = q_se[0].max(0) as u32;
+            h.flag |= 0x40 | extra_flag;
+            // Moved, not cloned: `z[0] < n_pri0`, and `alt_extra` reads only `xa0[n_pri0]`.
+            h.xa = xa0.take(z[0]);
+            h.hn = hn[0][z[0]];
+            h
+        };
+        let mut h1 = {
+            let mut h = reg2aln(fm, bns, &ropt[1], seqs[1].len() as i32, seqs[1], &a1[z[1]]);
+            h.mapq = q_se[1].max(0) as u32;
+            h.flag |= 0x80 | extra_flag;
+            // Moved, not cloned: `z[1] < n_pri1`, and `alt_extra` reads only `xa1[n_pri1]`.
+            h.xa = xa1.take(z[1]);
+            h.hn = hn[1][z[1]];
+            h
+        };
+        let regions = [&a0[z[0]], &a1[z[1]]];
+        let paired_bound = native
+            .filter(|_| proper)
+            .and_then(|n| n.matching(regions, [&h0, &h1]));
+        for (i, aln) in [&mut h0, &mut h1].into_iter().enumerate() {
+            let paired_cap = paired_bound.map(|q| q[i]);
+            if let Some(cap) =
+                crate::alt_lift::replacement_mapq_bound(caps[i], regions[i], aln, paired_cap)
+            {
+                aln.mapq = aln.mapq.min(cap);
+            }
+        }
+        // ---- The ALT hit, if this end has one worth reporting (`bwamem_pair.cpp:496`) --
+        // The paired record above is a primary-assembly hit. When the end ALSO hits an ALT
+        // contig, bwa emits that as a second, SUPPLEMENTARY record (0x800) so the ALT
+        // placement is not lost, while the pairing and the coordinate system stay anchored
+        // on the primary assembly.
+        //
+        // Only ONE candidate is ever considered: `a[n_pri]`, the first region after the
+        // primary-assembly prefix, i.e. the best-scoring ALT hit. It is dropped unless it
+        // clears `-T`, is unshadowed, and really is ALT. Nothing is emitted at all when the
+        // index has no ALT contigs, since then `n_pri == a.len()`.
+        let alt_extra = |i: usize,
+                         a: &[MemAlnReg],
+                         n_pri: usize,
+                         xa: &crate::alt::XaTags,
+                         seq: &[u8],
+                         flag_bit: u32|
+         -> Option<MemAln> {
+            if n_pri >= a.len() {
+                return None;
+            }
+            let p = &a[n_pri];
+            if p.score < opt.t || p.secondary >= 0 || !p.is_alt {
+                return None;
+            }
+            let mut g = reg2aln(fm, bns, &ropt[i], seq.len() as i32, seq, p);
+            g.flag |= 0x800 | flag_bit | extra_flag;
+            g.xa = xa.get(n_pri);
+            g.hn = hn[i][n_pri];
+            Some(g)
+        };
+        // bwa's `aa[i]`: every record emitted for this end, primary first. Its LENGTH is
+        // what makes the difference downstream, because `mem_aln2sam` uses it to decide
+        // whether an `SA:Z` is owed and how to clip.
+        let extra0 = alt_extra(0, a0, n_pri0, &xa0, seqs[0], 0x40);
+        let extra1 = alt_extra(1, a1, n_pri1, &xa1, seqs[1], 0x80);
+        // Backing storage for the TWO-record case only. On an index with no ALT contigs
+        // `alt_extra` returns `None` for every read, so `aa0`/`aa1` borrow `h0`/`h1` in
+        // place and nothing is allocated or copied. They used to be
+        // `vec![h0.clone()]`, which on the common path was one `Vec` plus a `MemAln` clone
+        // per end -- and a `MemAln` clone is its CIGAR `Vec`, its `md` String and its `xa`
+        // String, so up to eight allocations per pair to build two one-element lists that
+        // `mem_aln2sam` only ever reads.
+        let (both0, both1);
+        let aa0: &[MemAln] = match extra0 {
+            None => std::slice::from_ref(&h0),
+            Some(g) => {
+                both0 = [h0.clone(), g];
+                &both0
+            }
+        };
+        let aa1: &[MemAln] = match extra1 {
+            None => std::slice::from_ref(&h1),
+            Some(g) => {
+                both1 = [h1.clone(), g];
+                &both1
+            }
+        };
+
+        // The MATE handed to the other end's records is `h`, the paired primary record,
+        // never the ALT supplementary one (the C passes `&h[1]` and `&h[0]`).
+        // ONE buffer for both ends, taken from the per-thread scratch, so a pair costs no
+        // allocation here at all after the first one on this thread. It was two `Vec`s
+        // grown from empty per pair, each reallocating its way up to a few hundred bytes.
+        // Both ends still land in the buffer before anything is written, and now in a
+        // single `write_all` rather than two, so a pair's records cannot be split.
+        let mut buf = SCRATCH_SAM.with(|c| std::mem::take(&mut *c.borrow_mut()));
+        buf.clear();
+        for which in 0..aa0.len() {
+            mem_aln2sam(
+                bns,
+                names[0],
+                seqs[0],
+                quals[0],
+                comments[0],
+                aa0,
+                which,
+                Some(&h1),
+                softclip,
+                ref_hdr,
+                emit[0].as_ref(),
+                &mut buf,
+            );
+        }
+        for which in 0..aa1.len() {
+            mem_aln2sam(
+                bns,
+                names[1],
+                seqs[1],
+                quals[1],
+                comments[1],
+                aa1,
+                which,
+                Some(&h0),
+                softclip,
+                ref_hdr,
+                emit[1].as_ref(),
+                &mut buf,
+            );
+        }
+        if opt.meth.as_ref().is_some_and(|m| m.may_qcfail()) {
+            crate::meth::propagate_qcfail(&mut buf);
+        }
+        let wrote = w.write_all(&buf);
+        SCRATCH_SAM.with(|c| *c.borrow_mut() = buf);
+        return wrote;
     }
 
     // ---- stage 4: the no_pairing fallback ----
@@ -3537,26 +3689,30 @@ pub fn mem_sam_pe<W: Write>(
     // `h0`/`h1`: those regions rendered as alignments, used ONLY as the mate argument for the other
     // end's records. They are never emitted as records themselves on this path.
     let h0 = if w0 >= 0 {
-        reg2aln(
+        let mut h = reg2aln(
             fm,
             bns,
             &ropt[0],
             seqs[0].len() as i32,
             seqs[0],
             &a0[w0 as usize],
-        )
+        );
+        h.mapq = crate::alt_lift::cap_replacement_mapq(caps[0], &a0[w0 as usize], &h, h.mapq);
+        h
     } else {
         MemAln::unmapped()
     };
     let h1 = if w1 >= 0 {
-        reg2aln(
+        let mut h = reg2aln(
             fm,
             bns,
             &ropt[1],
             seqs[1].len() as i32,
             seqs[1],
             &a1[w1 as usize],
-        )
+        );
+        h.mapq = crate::alt_lift::cap_replacement_mapq(caps[1], &a1[w1 as usize], &h, h.mapq);
+        h
     } else {
         MemAln::unmapped()
     };
@@ -3584,7 +3740,7 @@ pub fn mem_sam_pe<W: Write>(
     // either is written so a pair's four-or-more lines never interleave with another thread's.
     let mut buf = SCRATCH_SAM.with(|c| std::mem::take(&mut *c.borrow_mut()));
     buf.clear();
-    mem_reg2sam(
+    mem_reg2sam_with_caps(
         fm,
         bns,
         &ropt[0],
@@ -3597,9 +3753,10 @@ pub fn mem_sam_pe<W: Write>(
         Some(&h1),
         emit[0].as_ref(),
         oa[0],
+        caps[0],
         &mut buf,
     );
-    mem_reg2sam(
+    mem_reg2sam_with_caps(
         fm,
         bns,
         &ropt[1],
@@ -3612,6 +3769,7 @@ pub fn mem_sam_pe<W: Write>(
         Some(&h0),
         emit[1].as_ref(),
         oa[1],
+        caps[1],
         &mut buf,
     );
     if opt.meth.as_ref().is_some_and(|m| m.may_qcfail()) {
@@ -3890,6 +4048,33 @@ mod region_view_tests {
             is_alt: false,
             alt_sc: 0,
         }
+    }
+
+    #[test]
+    fn native_pair_mapq_requires_both_emitted_cigars_to_match() {
+        let regions = [
+            region(&mut |_| 0),
+            region(&mut |n| if n == 60 { 55 } else { 0 }),
+        ];
+        let alns = std::array::from_fn(|i| {
+            let mut aln = MemAln::unmapped();
+            aln.pos = regions[i].rb;
+            aln.cigar = vec![((regions[i].re - regions[i].rb) as u32) << 4];
+            aln.mapq = [32, 60][i];
+            aln
+        });
+        let native = NativePairMapq { regions, alns };
+        let regions = [&native.regions[0], &native.regions[1]];
+        let [first, second] = &native.alns;
+        assert_eq!(native.matching(regions, [first, second]), Some([32, 60]));
+
+        // Change each CIGAR in isolation while preserving its query and reference spans.
+        let mut mate = second.clone();
+        mate.cigar = vec![10 << 4, (1 << 4) | 1, (1 << 4) | 2, 9 << 4];
+        assert_eq!(native.matching(regions, [first, &mate]), None);
+        let mut read = first.clone();
+        read.cigar.clone_from(&mate.cigar);
+        assert_eq!(native.matching(regions, [&read, second]), None);
     }
 
     #[test]

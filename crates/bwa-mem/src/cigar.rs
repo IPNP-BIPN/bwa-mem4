@@ -736,6 +736,17 @@ pub fn reg2aln(
     query_codes: &[u8],
     reg: &MemAlnReg,
 ) -> MemAln {
+    reg2aln_scored(fm, bns, opt, l_query, query_codes, reg).0
+}
+
+pub(crate) fn reg2aln_scored(
+    fm: &FmIndex,
+    bns: &BntSeq,
+    opt: &MemOpt,
+    l_query: i32,
+    query_codes: &[u8],
+    reg: &MemAlnReg,
+) -> (MemAln, i32) {
     // -------------------------------------------------------------------------------------
     // 1. Choose a band width for the global re-alignment.
     // -------------------------------------------------------------------------------------
@@ -815,10 +826,10 @@ pub fn reg2aln(
     // strictly wider than the one that produced `last_sc`.
     let mut attempt = 0;
     let mut last_sc = NO_PREVIOUS_SCORE;
-    // Whichever attempt the loop settled on. `_score` is the global score, discarded because AS:i
-    // reports the region's local score instead; `cigar` is still M/I/D-only (clips added in step 4)
+    // Whichever attempt the loop settled on. `score` is the global score used to screen a proposed
+    // ALT lift; AS:i still reports the region's local score. `cigar` is M/I/D-only here
     // and `mut` because step 4 edits it in place.
-    let (_score, mut cigar, nm, md) = loop {
+    let (score, mut cigar, nm, md) = loop {
         // Hard ceiling of 4x the command-line band, applied at the top of every iteration so that
         // the `w2 <<= 1` below can never overshoot it.
         w2 = w2.min(opt.w << 2);
@@ -928,7 +939,7 @@ pub fn reg2aln(
     } else {
         0
     };
-    MemAln {
+    let aln = MemAln {
         rid,
         pos: pos - contig_offset,
         is_rev,
@@ -969,7 +980,8 @@ pub fn reg2aln(
             -1
         },
         oa: None,
-    }
+    };
+    (aln, score)
 }
 
 /// Format a CIGAR (`len<<4|op`) as a SAM string, or `*` when empty.

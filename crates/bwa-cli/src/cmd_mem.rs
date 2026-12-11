@@ -100,10 +100,20 @@ use bwa_core::MemOpt;
 use bwa_index::{BntSeq, FmIndex};
 use bwa_io::{sam, FastqReader, InterleavedFastqReader, PairedFastqReader, Record, SqRecord};
 use bwa_mem::{
-    align_reads_batched, alt::mem_gen_alt, batch_mate_rescue, cigar::cigar_string_which,
-    cigar::MemAln, cigar_string, lazy_csub, mem_approx_mapq_se, mem_mark_primary_se,
-    mem_pestat_from, mem_sam_pe, mem_sort_dedup_patch, pe::resolve_pending, pestat_samples,
-    reg2aln, tie_break_id, MemAlnReg, PairRescueData, PeStat, PendS2,
+    align_reads_batched,
+    alt::mem_gen_alt,
+    alt_lift::{
+        cap_replacement_mapq, project_read_with_mapq, project_read_with_mapq_from_snapshot,
+        ProjectedRead, ReplacementMapq,
+    },
+    batch_mate_rescue,
+    cigar::cigar_string_which,
+    cigar::MemAln,
+    cigar_string, lazy_csub, mem_approx_mapq_se, mem_mark_primary_se, mem_pestat_from,
+    mem_sort_dedup_patch,
+    pe::resolve_pending,
+    pe::{mem_sam_pe_with_caps, native_pair_mapq, NativePairMapq},
+    pestat_samples, reg2aln, tie_break_id, MemAlnReg, PairRescueData, PeStat, PendS2,
 };
 use bwa_neon::NeonBackend;
 
@@ -3320,11 +3330,25 @@ fn load_alt_project(
 /// `--alt-project primary`: read ends written unmapped with `OA:Z` (a pair with both counts 2).
 static ALT_DEMOTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Pair `i`'s two `OA:Z` values, or none when projection is off.
-fn pair_oa(oa_all: &[[Option<Vec<u8>>; 2]], i: usize) -> [Option<&[u8]>; 2] {
-    oa_all
+struct PairProjection {
+    ends: [ProjectedRead; 2],
+    native: Option<Box<NativePairMapq>>,
+}
+
+fn pair_oa(projection: &[PairProjection], i: usize) -> [Option<&[u8]>; 2] {
+    projection.get(i).map_or([None, None], |p| {
+        [p.ends[0].oa.as_deref(), p.ends[1].oa.as_deref()]
+    })
+}
+
+fn pair_caps(projection: &[PairProjection], i: usize) -> [&[ReplacementMapq]; 2] {
+    projection
         .get(i)
-        .map_or([None, None], |o| [o[0].as_deref(), o[1].as_deref()])
+        .map_or([&[], &[]], |p| [&p.ends[0].mapq_caps, &p.ends[1].mapq_caps])
+}
+
+fn pair_native(projection: &[PairProjection], i: usize) -> Option<&NativePairMapq> {
+    projection.get(i).and_then(|p| p.native.as_deref())
 }
 
 /// The fork's closing line under `--alt-project primary`.
@@ -3505,12 +3529,13 @@ fn finish_se(
         bwa_mem::stamp_is_alt(bns, &mut regs);
     }
     // `--alt-project`: right after the stamp, before primary marking reads `is_alt`.
-    let oa = if opt.alt_lift.is_some() {
-        bwa_mem::alt_lift::project_read(fm, bns, opt, codes, &mut regs)
+    let mark_id = tie_break_id(opt, rec.name(), read_id);
+    let ProjectedRead { oa, mapq_caps } = if opt.alt_lift.is_some() {
+        project_read_with_mapq(fm, bns, opt, codes, &mut regs, mark_id)
     } else {
-        None
+        ProjectedRead::default()
     };
-    mem_mark_primary_se(opt, &mut regs, tie_break_id(opt, rec.name(), read_id));
+    mem_mark_primary_se(opt, &mut regs, mark_id);
     // `-5` (`MEM_F_PRIMARY5`): make the 5'-most segment of a split alignment the primary, which
     // score-ranking would not. Runs here, immediately after the marking and before anything reads
     // the region order.
@@ -3577,6 +3602,7 @@ fn finish_se(
         } else {
             mem_approx_mapq_se(opt, reg)
         };
+        mapq = cap_replacement_mapq(&mapq_caps, reg, &aln, mapq);
         // Non-first *primary* hits are supplementary. A secondary never is.
         // `!alns.is_empty()` is precisely "a record has already been emitted for this read", per the
         // loop invariant above; it decides FLAG 0x800 (or 0x100 under `-M`) and hard clipping.
@@ -4042,51 +4068,46 @@ fn run_pe(
                     .map(|_| (regs_iter.next().unwrap(), regs_iter.next().unwrap()))
                     .collect()
             });
-        // `--alt-project`: lift each end's regions before pestat, rescue and pairing read them.
-        // Under `primary`, the `OA:Z` each end carries if it ends up unmapped, by pair; empty
-        // when projection is off.
-        let oa_all: Vec<[Option<Vec<u8>>; 2]> = if opt.alt_lift.is_some() {
-            paired
-                .par_iter_mut()
-                .zip(batch.par_iter())
-                .map_init(Vec::new, |codes, ((r1, r2), (rec1, rec2))| {
-                    let mut end = |rec: &Record, packed: &mut PackedList| {
-                        codes.clear();
-                        rec.codes_into(codes);
-                        let mut regs = unpack_list(packed);
-                        let oa = bwa_mem::alt_lift::project_read(fm, bns, opt, codes, &mut regs);
-                        *packed = pack_list(regs);
-                        oa
-                    };
-                    [end(rec1, r1), end(rec2, r2)]
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let oa_all = &oa_all;
-
-        // ---- Insert-size distribution, estimated once over the WHOLE batch. This is why batch
-        //      boundaries (`-K`) are visible in paired-end output ----
-        // Borrowed view of every mate's regions, re-interleaved, as `mem_pestat` expects: it reads
-        // consecutive pairs of entries as the two ends of one pair.
-        // Charged to `dedup_prep`, the row that used to move every pair into one struct with its
-        // records: the stages below zip `batch` with `paired` instead.
-        let regs_ref: Vec<&PackedList> = stage_time::measure(Stage::DedupPrep, || {
-            paired
-                .iter()
-                .flat_map(|(regs1, regs2)| [regs1, regs2])
-                .collect()
-        });
-        // The insert-size model in force for THIS batch: the four orientations' mean, std and the
-        // properly-paired bounds, in bases. Fixed by `-I`, or inferred from this batch's own
-        // unambiguous pairs. Read by both mate rescue and `mem_sam_pe`.
-        let pes = match pes0 {
-            Some(fixed) => fixed,
+        // Mate rescue, batched across the whole pair batch so the per-anchor insert-window SW fills
+        // the SIMD lanes. Byte-identical to the per-pair rescue in `mem_sam_pe` (which is then told to
+        // skip it). `BWA4_SCALAR_RESCUE` keeps the per-pair path for A/B verification.
+        // `BWA4_SCALAR_RESCUE`: set to any value (presence only, content ignored) to skip the
+        // batched pass here and let `mem_sam_pe` do its original per-pair rescue instead. Default
+        // off. An A/B verification switch: both paths are byte-identical, only the speed differs.
+        let scalar_rescue = std::env::var_os("BWA4_SCALAR_RESCUE").is_some();
+        // `BWA4_NO_RESCUE=1` skips mate rescue entirely, the analogue of bwa-mem2's `-S`. It is a
+        // MEASUREMENT gate, not a lever: it changes the output by design, exactly as `-S` does. It
+        // exists so our rescue cost can be measured DIRECTLY and compared like-for-like against
+        // `bwa-mem2 -S`, instead of decomposed as `PE - 2 x SE` (which assumes a read costs the same
+        // to seed and extend in SE as in PE -- unverified).
+        // `-S` (MEM_F_NO_RESCUE) is the user-facing form of the same gate.
+        // Presence-only, like the gate above; the documented spelling is `BWA4_NO_RESCUE=1` but any
+        // value works. Default off. True here means NO rescue happens anywhere, batched or per-pair.
+        let no_rescue =
+            std::env::var_os("BWA4_NO_RESCUE").is_some() || opt.flag & flags::NO_RESCUE != 0;
+        let fit_pestat = |paired: &[(PackedList, PackedList)]| {
+            if let Some(fixed) = pes0 {
+                return fixed;
+            }
+            // ---- Insert-size distribution, estimated once over the WHOLE batch. This is why batch
+            //      boundaries (`-K`) are visible in paired-end output ----
+            // Borrowed view of every mate's regions, re-interleaved, as `mem_pestat` expects: it reads
+            // consecutive pairs of entries as the two ends of one pair.
+            // Charged to `dedup_prep`, the row that used to move every pair into one struct with its
+            // records: the stages below zip `batch` with `paired` instead.
+            let regs_ref: Vec<&PackedList> = stage_time::measure(Stage::DedupPrep, || {
+                paired
+                    .iter()
+                    .flat_map(|(regs1, regs2)| [regs1, regs2])
+                    .collect()
+            });
+            // The insert-size model in force for THIS batch: the four orientations' mean, std and the
+            // properly-paired bounds, in bases. Fixed by `-I`, or inferred from this batch's own
+            // unambiguous pairs. Read by both mate rescue and `mem_sam_pe`.
             // `mem_pestat` spread over the pool: its walk over every pair's regions (~24 ns a pair,
             // cache misses) and its sorts were a serial 0.7% of the wall on four cores. The lists
             // are sorted before the fit, so the order they are gathered in cannot matter.
-            None => stage_time::measure(Stage::Pestat, || {
+            stage_time::measure(Stage::Pestat, || {
                 let mut samples = regs_ref
                     .par_chunks(2 * 8192)
                     .map(|reads| {
@@ -4111,28 +4132,103 @@ fn run_pe(
                     });
                 samples.iter_mut().for_each(|s| s.par_sort_unstable());
                 mem_pestat_from(samples)
-            }),
+            })
         };
-        // Only pestat reads it; freed here, not at the end of the batch (2 x 16 B a pair).
-        drop(regs_ref);
+        let native_pes = (opt.alt_lift.is_some() && opt.flag & flags::NOPAIRING == 0)
+            .then(|| fit_pestat(&paired));
+        let report_native = std::env::var_os("BWA4_ALT_NATIVE_STATS").is_some();
+        let native_calls = std::sync::atomic::AtomicUsize::new(0);
+        let native_proper = std::sync::atomic::AtomicUsize::new(0);
+        let native_rescue = !no_rescue && opt.max_matesw > 0;
+        // Project after sampling the original candidate lists. Only pairs with a
+        // replacement cap need an independent native selection.
+        let projection_all: Vec<PairProjection> = if opt.alt_lift.is_some() {
+            paired
+                .par_iter_mut()
+                .zip(batch.par_iter())
+                .enumerate()
+                .map_init(
+                    || [Vec::new(), Vec::new()],
+                    |codes, (i, ((r1, r2), (rec1, rec2)))| {
+                        let id = tie_break_id(opt, rec1.name(), base_pair + i as u64);
+                        for (rec, code) in [rec1, rec2].into_iter().zip(codes.iter_mut()) {
+                            code.clear();
+                            rec.codes_into(code);
+                        }
 
-        // Mate rescue, batched across the whole pair batch so the per-anchor insert-window SW fills
-        // the SIMD lanes. Byte-identical to the per-pair rescue in `mem_sam_pe` (which is then told to
-        // skip it). `BWA4_SCALAR_RESCUE` keeps the per-pair path for A/B verification.
-        // `BWA4_SCALAR_RESCUE`: set to any value (presence only, content ignored) to skip the
-        // batched pass here and let `mem_sam_pe` do its original per-pair rescue instead. Default
-        // off. An A/B verification switch: both paths are byte-identical, only the speed differs.
-        let scalar_rescue = std::env::var_os("BWA4_SCALAR_RESCUE").is_some();
-        // `BWA4_NO_RESCUE=1` skips mate rescue entirely, the analogue of bwa-mem2's `-S`. It is a
-        // MEASUREMENT gate, not a lever: it changes the output by design, exactly as `-S` does. It
-        // exists so our rescue cost can be measured DIRECTLY and compared like-for-like against
-        // `bwa-mem2 -S`, instead of decomposed as `PE - 2 x SE` (which assumes a read costs the same
-        // to seed and extend in SE as in PE -- unverified).
-        // `-S` (MEM_F_NO_RESCUE) is the user-facing form of the same gate.
-        // Presence-only, like the gate above; the documented spelling is `BWA4_NO_RESCUE=1` but any
-        // value works. Default off. True here means NO rescue happens anywhere, batched or per-pair.
-        let no_rescue =
-            std::env::var_os("BWA4_NO_RESCUE").is_some() || opt.flag & flags::NO_RESCUE != 0;
+                        let mut a1 = unpack_list(r1);
+                        let mut a2 = unpack_list(r2);
+                        let ends = [
+                            project_read_with_mapq_from_snapshot(
+                                fm,
+                                bns,
+                                opt,
+                                &codes[0],
+                                &mut a1,
+                                id << 1,
+                                r1.iter_unpacked(),
+                            ),
+                            project_read_with_mapq_from_snapshot(
+                                fm,
+                                bns,
+                                opt,
+                                &codes[1],
+                                &mut a2,
+                                (id << 1) | 1,
+                                r2.iter_unpacked(),
+                            ),
+                        ];
+                        let old1 = std::mem::replace(r1, pack_list(a1));
+                        let old2 = std::mem::replace(r2, pack_list(a2));
+                        let native = native_pes
+                            .as_ref()
+                            .filter(|_| ends.iter().any(|e| !e.mapq_caps.is_empty()))
+                            .map(|pes| (pes, [unpack_list(&old1), unpack_list(&old2)]));
+
+                        let native = native.and_then(|(pes, regs)| {
+                            if report_native {
+                                native_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            let selected = native_pair_mapq(
+                                fm,
+                                bns,
+                                opt,
+                                pes,
+                                id,
+                                [&codes[0], &codes[1]],
+                                regs,
+                                native_rescue,
+                                scalar_rescue,
+                            );
+                            if report_native && selected.is_some() {
+                                native_proper.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            selected
+                        });
+                        PairProjection {
+                            ends,
+                            native: native.map(Box::new),
+                        }
+                    },
+                )
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let projection_all = &projection_all;
+        if report_native {
+            let calls = native_calls.load(std::sync::atomic::Ordering::Relaxed);
+            let proper = native_proper.load(std::sync::atomic::Ordering::Relaxed);
+            eprintln!(
+                "[ALT-native] batch_pairs={} evaluated={} native_proper={} rescue_requested={}",
+                batch.len(),
+                calls,
+                proper,
+                if native_rescue { calls } else { 0 }
+            );
+        }
+        let pes = fit_pestat(&paired);
+
         // Per rescue chunk, its first pair and its table of pending `csub` jobs (`lazy_csub`).
         let mut pend_tables: Vec<(usize, Vec<PendS2>)> = Vec::new();
         if !scalar_rescue && !no_rescue {
@@ -4188,7 +4284,16 @@ fn run_pe(
                 let n = recs.len();
                 let resolve = |prev: &mut Vec<(Vec<u8>, Vec<Deferred>)>| {
                     if prev.iter().any(|(_, d)| !d.is_empty()) {
-                        emit_deferred(fm, bns, opt, &pes, base_pair, &pend_tables, oa_all, prev);
+                        emit_deferred(
+                            fm,
+                            bns,
+                            opt,
+                            &pes,
+                            base_pair,
+                            &pend_tables,
+                            projection_all,
+                            prev,
+                        );
                     }
                 };
                 let emit = || -> Vec<(Vec<u8>, Vec<Deferred>)> {
@@ -4230,7 +4335,7 @@ fn run_pe(
                                     .any(|r| lazy_csub::index(r.csub).is_some())
                                     .then(|| (regs1.clone(), regs2.clone()));
                                 let at = buf.len();
-                                mem_sam_pe(
+                                mem_sam_pe_with_caps(
                                     fm,
                                     bns,
                                     opt,
@@ -4245,7 +4350,9 @@ fn run_pe(
                                     // rescue_done: true when nothing further should rescue -- either the batched
                                     // pass already did it, or BWA4_NO_RESCUE suppressed it outright.
                                     !scalar_rescue || no_rescue,
-                                    pair_oa(oa_all, pair_in_batch),
+                                    pair_oa(projection_all, pair_in_batch),
+                                    pair_caps(projection_all, pair_in_batch),
+                                    pair_native(projection_all, pair_in_batch),
                                     &mut buf,
                                 )
                                 .expect("write to Vec");
@@ -4322,7 +4429,7 @@ fn emit_deferred(
     pes: &[PeStat; 4],
     base_pair: u64,
     pend_tables: &[(usize, Vec<PendS2>)],
-    oa_all: &[[Option<Vec<u8>>; 2]],
+    projection_all: &[PairProjection],
     bufs: &mut [(Vec<u8>, Vec<Deferred>)],
 ) {
     let table = |pair: usize| &pend_tables[pend_tables.partition_point(|t| t.0 <= pair) - 1].1;
@@ -4372,7 +4479,9 @@ fn emit_deferred(
                     pes,
                     base_pair,
                     table(d.pair),
-                    pair_oa(oa_all, d.pair),
+                    pair_oa(projection_all, d.pair),
+                    pair_caps(projection_all, d.pair),
+                    pair_native(projection_all, d.pair),
                     d,
                     vals,
                     &mut out,
@@ -4395,6 +4504,8 @@ fn emit_resolved(
     base_pair: u64,
     table: &[PendS2],
     oa: [Option<&[u8]>; 2],
+    caps: [&[ReplacementMapq]; 2],
+    native: Option<&NativePairMapq>,
     d: Deferred,
     mut vals: Vec<(u32, i32)>,
     out: &mut Vec<u8>,
@@ -4411,7 +4522,7 @@ fn emit_resolved(
             }
         }
         let at = out.len();
-        mem_sam_pe(
+        mem_sam_pe_with_caps(
             fm,
             bns,
             opt,
@@ -4425,6 +4536,8 @@ fn emit_resolved(
             &mut regs2,
             true,
             oa,
+            caps,
+            native,
             out,
         )
         .expect("write to Vec");
@@ -4702,6 +4815,133 @@ mod tests {
         );
     }
     use super::*;
+
+    #[test]
+    fn deferred_mate_score_preserves_active_pair_mapq_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/alt_replacement_mapq");
+        let prefix = dir.path().join("idx");
+        bwa_index::build_index_with_prefix(&fixtures.join("paired_cap.fa"), &prefix).unwrap();
+        let sidecar = prefix.with_extension("alt");
+        std::fs::write(&sidecar, b"F\t0\tP\t1001\t60\t300M\t*\t0\t0\t*\t*\n").unwrap();
+        let bns = BntSeq::load(&prefix).unwrap();
+        let fm = FmIndex::load(&prefix).unwrap();
+        let (table, _) = bwa_mem::alt_lift::load(&sidecar, &bns, None).unwrap();
+        let opt = MemOpt {
+            alt_lift: Some(std::sync::Arc::new(table)),
+            ..MemOpt::default()
+        };
+        let pes = parse_insert_size("419,30,550,300").unwrap();
+        let [r1, r2] = ["r1.fq", "r2.fq"].map(|name| {
+            FastqReader::from_path(fixtures.join(name))
+                .unwrap()
+                .next_record()
+                .unwrap()
+                .unwrap()
+        });
+        let mut codes = Vec::new();
+        r1.codes_into(&mut codes);
+        let n1 = codes.len();
+        r2.codes_into(&mut codes);
+        let seqs = [&codes[..n1], &codes[n1..]];
+        let mut regs = seqs.map(|seq| bwa_mem::align_read_dedup(&fm, &bns, &opt, seq));
+        let id = tie_break_id(&opt, r1.name(), 0);
+        let native = native_pair_mapq(&fm, &bns, &opt, &pes, id, seqs, regs.clone(), false, false)
+            .expect("the native pairing must choose P for both ends");
+        let ends = [0, 1].map(|i| {
+            project_read_with_mapq(&fm, &bns, &opt, seqs[i], &mut regs[i], (id << 1) | i as u64)
+        });
+        assert!(
+            !ends[0].mapq_caps.is_empty(),
+            "the projected R1 must carry a cap"
+        );
+        let projection = [PairProjection {
+            ends,
+            native: Some(Box::new(native)),
+        }];
+
+        // Model the pending score of the chosen mate explicitly so this tests deferred emission
+        // without relying on a particular SIMD rescue kernel to produce a pending entry.
+        assert_eq!(regs[1].len(), 1);
+        let job = PendS2 {
+            rb: 1320,
+            len: 150,
+            rev: true,
+            read: 1,
+        };
+        let mut eager = regs.clone();
+        eager[1][0].csub = resolve_pending(&fm, &opt, &[(job, seqs)])[0];
+        regs[1][0].csub = lazy_csub::encode(0);
+
+        let emit = |[a0, a1]: &mut [Vec<MemAlnReg>; 2]| {
+            let mut out = Vec::new();
+            mem_sam_pe_with_caps(
+                &fm,
+                &bns,
+                &opt,
+                &pes,
+                0,
+                &[r1.name(), r2.name()],
+                &seqs,
+                &[r1.qual(), r2.qual()],
+                &[r1.comment(), r2.comment()],
+                a0,
+                a1,
+                true,
+                pair_oa(&projection, 0),
+                pair_caps(&projection, 0),
+                pair_native(&projection, 0),
+                &mut out,
+            )
+            .unwrap();
+            out
+        };
+        let expected = emit(&mut eager);
+        let mut ids = Vec::new();
+        lazy_csub::take(&mut ids);
+        assert!(ids.is_empty());
+        let _ = emit(&mut regs.clone());
+        lazy_csub::take(&mut ids);
+        assert!(!ids.is_empty() && ids.iter().all(|&id| id == 0));
+
+        let [a0, a1] = regs;
+        let deferred = Deferred {
+            at: 0,
+            pair: 0,
+            codes,
+            n1,
+            recs: (r1, r2),
+            regs: (a0, a1),
+            ids,
+        };
+        let mut bufs = [(Vec::new(), vec![deferred])];
+        emit_deferred(
+            &fm,
+            &bns,
+            &opt,
+            &pes,
+            0,
+            &[(0, vec![job])],
+            &projection,
+            &mut bufs,
+        );
+        assert!(bufs[0].1.is_empty());
+        assert_eq!(bufs[0].0, expected);
+        let sam = std::str::from_utf8(&bufs[0].0).unwrap();
+        let mut lines = sam.lines();
+        let first = lines.next().unwrap();
+        assert!(
+            first.starts_with("known_origin\t99\tP\t1051\t40\t150M\t=\t1321\t420\t"),
+            "{first}"
+        );
+        assert!(first.contains("\tXL:Z:F"), "{first}");
+        assert!(lines
+            .next()
+            .unwrap()
+            .starts_with("known_origin\t147\tP\t1321\t60\t150M\t"));
+        assert!(lines.next().is_none());
+    }
 
     /// The chunks tile `0..n` in order within `[min, max]` (only the last may be shorter), and
     /// [`run_in_order`] hands results back in chunk order whichever worker finished first.
