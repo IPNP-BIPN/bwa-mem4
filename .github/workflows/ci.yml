@@ -37,7 +37,32 @@ env:
   RUST_TOOLCHAIN: "1.96.1"
 
 jobs:
+  # A pull request that only touches Markdown skips the two macOS entries below: their runners can
+  # sit unacquired for an hour and then fail a docs PR. The Linux entries still run, because branch
+  # protection requires them by name. Every other event (push, merge queue, schedule) builds all four.
+  changes:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      docs_only: ${{ steps.d.outputs.docs_only }}
+    steps:
+      - id: d
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          docs_only=false
+          if [ "${{ github.event_name }}" = pull_request ]; then
+            files=$(gh api --paginate "repos/${{ github.repository }}/pulls/$PR/files" --jq '.[].filename')
+            grep -qvE '\.md$' <<< "$files" || docs_only=true
+          fi
+          echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
+
   build-test:
+    needs: changes
     # Every event builds all four targets. The matrix was briefly trimmed on pull requests to cut
     # the bill while the repository was private, where macOS runners bill at roughly 10x. The repo
     # is public now and standard runners are free, so that trade no longer buys anything and the
@@ -62,6 +87,9 @@ jobs:
             target_id: macos-arm64
           - os: macos-26-intel
             target_id: macos-x86_64
+        exclude:
+          - os: ${{ needs.changes.outputs.docs_only == 'true' && 'macos-26' || 'none' }}
+          - os: ${{ needs.changes.outputs.docs_only == 'true' && 'macos-26-intel' || 'none' }}
     steps:
       - uses: actions/checkout@v7
         with:
