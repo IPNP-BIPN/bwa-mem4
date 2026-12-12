@@ -138,8 +138,10 @@ jobs:
           # `.target.test == true` is load-bearing and cost a run: without it the first executable
           # cargo reports is the `bench_batch` EXAMPLE, which runs happily under emulation, prints a
           # throughput table, and proves nothing about any kernel's correctness.
+          # `.target.kind == ["lib"]` keeps only the crate's own unit tests, where the AVX-512 tests
+          # live: an integration test binary under tests/ may be listed first and holds none of them.
           cargo test -p bwa-mem4-neon --release --no-run --message-format=json \
-            | jq -r 'select(.executable != null and .target.test == true) | .executable' | tee /tmp/testbins
+            | jq -r 'select(.executable != null and .target.test == true and .target.kind == ["lib"]) | .executable' | tee /tmp/testbins
           test -s /tmp/testbins || { echo "cargo built no test binary" >&2; exit 1; }
           # The CIGAR wavefront's 32-lane kernel lives in bwa-extend.
           cargo test -p bwa-mem4-extend --release --no-run --message-format=json \
@@ -266,7 +268,7 @@ jobs:
           RUSTFLAGS: ""
         run: |
           cargo test -p bwa-mem4-neon --release --no-run --message-format=json \
-            | jq -r 'select(.executable != null and .target.test == true) | .executable' | tee /tmp/testbins
+            | jq -r 'select(.executable != null and .target.test == true and .target.kind == ["lib"]) | .executable' | tee /tmp/testbins
           test -s /tmp/testbins || { echo "cargo built no test binary" >&2; exit 1; }
 
       - name: Run them under an emulated AVX-512 CPU
