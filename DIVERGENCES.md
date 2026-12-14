@@ -4,6 +4,10 @@ Suivi de la traine de parite. Chaque entree : champ concerne, cause, statut, pla
 
 ## Acceptees (par conception)
 
+- **`index --no-capsa-memoization` (compilation avec CaPS-SA uniquement).** Cette option,
+  absente de bwa-mem2, desactive le cache des longs prefixes communs pour reduire la memoire
+  utilisee pendant la fusion. Le format et le contenu de l'index restent inchanges.
+
 - **Mode `--meth` : l'oracle est bwa-mem3 0.18, pas bwa-mem2.** bwa-mem2 n'a pas de mode
   methylation. Parite octet a octet avec bwa-mem3 0.18 via `scripts/meth_oracle_diff.sh` ; les
   ecarts restants (hors jeu de test) sont listes dans `docs/meth-mode.md`.
