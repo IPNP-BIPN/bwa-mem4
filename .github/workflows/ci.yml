@@ -127,6 +127,11 @@ jobs:
       - name: Test (release)
         run: cargo test --workspace --release
 
+      - name: Test CaPS-SA memoization
+        # Scheduled builds can check out an older main without this test.
+        if: matrix.target_id == 'linux-x86_64' && (github.event_name != 'schedule' || hashFiles('crates/bwa-cli/tests/capsa_memoization.rs') != '')
+        run: cargo test --locked -p bwa-mem4 --no-default-features --features capsa --test capsa_memoization
+
   # WHY THIS EXISTS. Everything above pins 1.96.1, which is correct for a release gate: it is the
   # MSRV, and a matrix that floats would make a red tick mean "someone upstream shipped a lint"
   # rather than "this change is broken". The cost of that pin is a blind spot, and it was not

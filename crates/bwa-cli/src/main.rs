@@ -133,7 +133,7 @@ static GLOBAL: bwa_mem4::stage_alloc::Counting<std::alloc::System> =
 use bwa_mem4::{cmd_index, cmd_mem};
 
 // Top-level parsed command line. Holds nothing but the chosen subcommand: every real option lives
-// on `cmd_index::IndexArgs` or `cmd_mem::MemArgs`.
+// on `cmd_index::IndexCli` or `cmd_mem::MemArgs`.
 //
 // Deliberately a `//` comment, not `///`: clap derives `long_about` from a struct's doc comment, so
 // a `///` here would appear in `bwa-mem4 --help`. The `about` string in the attribute below is the
@@ -159,7 +159,7 @@ struct Cli {
 enum Cmd {
     // Variant payload: the one FASTA path to index. Run once per reference, minutes and tens of GB.
     /// Build the FMD index from a FASTA reference. Output is byte-identical to `bwa-mem2 index`.
-    Index(cmd_index::IndexArgs),
+    Index(cmd_index::IndexCli),
     // Variant payload: the whole `mem` option surface (~35 flags plus 2-3 positionals). This is the
     // variant every production run takes.
     /// Align reads to an indexed reference.
@@ -223,7 +223,7 @@ fn main() -> anyhow::Result<()> {
         // `index` keeps mimalloc's purge: each stage frees arrays the size of the genome (the
         // FASTA, the forward codes, a whole plain index before the `--meth` one), and kept they
         // sit under the suffix array's peak.
-        Cmd::Index(args) => cmd_index::run(args),
+        Cmd::Index(args) => cmd_index::run_cli(args),
         Cmd::Mem(args) => {
             #[cfg(feature = "mimalloc")]
             keep_freed_pages();
